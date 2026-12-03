@@ -231,7 +231,7 @@ async def reindex_documents_by_filename(
         raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from exc
     except DocumentLockedError as exc:
         raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
-    return [ReindexDocumentResult(**result.to_dict()) for result in results]
+    return [ReindexDocumentResult.model_validate(result.to_dict()) for result in results]
 
 
 @admin_router.post(

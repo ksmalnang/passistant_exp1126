@@ -22,7 +22,6 @@ class ResponseNode:
     service behavior when it is not. Constructs prompts based on:
     - Classified intent
     - Retrieved document chunks
-    - Student record data
     - Conversation history
     """
 

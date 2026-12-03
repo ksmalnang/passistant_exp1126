@@ -62,20 +62,6 @@ async def test_knowledge_base_ingestion_writes_ocr_cache(tmp_path: Path) -> None
     assert indexer.documents == [document]
 
 
-async def test_chat_upload_path_does_not_write_cache(tmp_path: Path) -> None:
-    """The chat-upload graph path never indexes, so it must not write a cache."""
-    cache = OCRCache(tmp_path / "cache")
-    processor = DocumentProcessingService(FakeTextExtractor())
-    service = _ingestion_service(tmp_path, cache=cache, processor=processor)
-
-    document = service.prepare_upload(PDF_BYTES, "chat.pdf")
-    await processor.process_document(document)
-
-    assert document.processing_status is ProcessingStatus.COMPLETED
-    assert cache.list() == []
-    assert cache.exists(document.document_id) is False
-
-
 async def test_cache_write_failure_does_not_fail_ingestion(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -93,6 +79,28 @@ async def test_cache_write_failure_does_not_fail_ingestion(
 
     assert document.processing_status is ProcessingStatus.COMPLETED
     assert cache.exists(document.document_id) is False
+
+
+@pytest.mark.parametrize("text", ["", "Readable but not indexable"])
+async def test_upload_with_zero_chunks_fails_and_keeps_ocr_cache(tmp_path, text) -> None:
+    cache = OCRCache(tmp_path / "cache")
+
+    class EmptyIndexer(FakeIndexer):
+        async def index_document(self, document, *, replace_existing=False):
+            return SimpleNamespace(chunk_count=0, indexed_chars=0, issues=["No chunks to index."])
+
+    service = _ingestion_service(
+        tmp_path,
+        cache=cache,
+        indexer=EmptyIndexer(),
+        extractor=FakeTextExtractor(make_ocr_result(page_texts=[text])),
+    )
+
+    document = await service.ingest_upload(PDF_BYTES, "handbook.pdf")
+
+    assert document.processing_status == ProcessingStatus.FAILED
+    assert document.processing_error
+    assert cache.exists(document.document_id)
 
 
 async def test_cache_disabled_skips_write(

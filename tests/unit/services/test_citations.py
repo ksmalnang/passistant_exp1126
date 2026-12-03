@@ -12,6 +12,18 @@ from src.services.response_generation import (
 from src.utils.state import AgentState, Citation
 
 
+def test_fallback_masks_identifiers_before_truncating_document_text() -> None:
+    service = ResponseGenerationService(llm_provider=lambda: None)
+    state = AgentState(
+        retrieved_chunks=[{"text": f"{'a' * 294} {'9' * 16}", "score": 0.9}],
+    )
+
+    result = service.generate(state)
+
+    assert "Based on available documents" in result["draft_response"]
+    assert "9" not in result["draft_response"]
+
+
 def test_unit_context_keeps_complete_token_bounded_chunk() -> None:
     text = "Isi dokumen. " * 250 + "PERSYARATAN_TERAKHIR"
     context = ResponseContextBuilder(top_k=1).build(
@@ -250,7 +262,7 @@ def test_unit_context_builder_includes_previous_turn_evidence() -> None:
                 "final_score": 0.9,
             }
         ],
-        conversation_evidence=[
+        previous_evidence=[
             {
                 "chunk_id": "previous",
                 "filename": "Old.pdf",
@@ -276,7 +288,7 @@ def test_unit_context_builder_deduplicates_previous_evidence() -> None:
         "text": "Same rule.",
         "final_score": 0.9,
     }
-    state = AgentState(retrieved_chunks=[chunk], conversation_evidence=[chunk])
+    state = AgentState(retrieved_chunks=[chunk], previous_evidence=[chunk])
 
     context = builder.build(state)
 

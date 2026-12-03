@@ -32,8 +32,12 @@ class OutputGuard:
             if pattern.search(text):
                 return self._SYSTEM_LEAK_RESPONSE
 
-        filtered = text
-        filtered = self.PII_PATTERNS["nim"].sub("[NIM disamarkan]", filtered)
-        filtered = self.PII_PATTERNS["phone"].sub("[nomor telepon disamarkan]", filtered)
-        filtered = self.PII_PATTERNS["email"].sub("[email disamarkan]", filtered)
-        return filtered
+        return self.mask_pii(text)
+
+    @classmethod
+    def mask_pii(cls, text: str) -> str:
+        """Redact sensitive identifiers in an answer or source preview."""
+        text = cls.PII_PATTERNS["nik"].sub("[NIK disamarkan]", text)
+        text = cls.PII_PATTERNS["nim"].sub("[NIM disamarkan]", text)
+        text = cls.PII_PATTERNS["phone"].sub("[nomor telepon disamarkan]", text)
+        return cls.PII_PATTERNS["email"].sub("[email disamarkan]", text)

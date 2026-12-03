@@ -1,6 +1,6 @@
-# PASsistant — Academic Services & Student Records Chatbot
+# PASsistant — Academic Services Chatbot
 
-A **LangGraph-powered RAG chatbot** for Universitas Pasundan's Faculty of Engineering that answers student questions about **academic policies**, **curriculum**, and **student records**. Features document OCR ingestion, vector indexing, hybrid retrieval (dense + BM25) with cross-encoder reranking, and GLM-OCR for PDF ingestion.
+A **LangGraph-powered RAG chatbot** for Universitas Pasundan's Faculty of Engineering that answers student questions about **academic policies** and **curriculum**. Features document OCR ingestion, vector indexing, hybrid retrieval (dense + BM25) with cross-encoder reranking, and GLM-OCR for PDF ingestion.
 
 ---
 
@@ -35,7 +35,7 @@ A **LangGraph-powered RAG chatbot** for Universitas Pasundan's Faculty of Engine
 - **RAGAS Evaluation** — Automated RAG quality assessment with Faithfulness, Context Recall, and Factual Correctness
 - **Session Management** — In-memory session tracking for continuous conversations
 - **Rate Limiting** — In-memory rolling window rate limiting per IP
-- **Multi-channel** — Interactive CLI, REST API, WebSocket streaming (with SSE resume via `Last-Event-ID`), and Telegram bot integration (including photo/image uploads)
+- **Multi-channel** — Interactive CLI, REST API, WebSocket streaming (with SSE resume via `Last-Event-ID`), and text-only Telegram bot integration
 
 ---
 
@@ -46,21 +46,15 @@ flowchart TD
     User([User Query]) --> InputGuard[Input Guard]
     InputGuard --> Router[Router Node]
     
-    Router -->|upload| OCR[OCR Ingest]
-    Router -->|student| Record[Record Lookup]
     Router -->|query_document| Retrieval[Retrieval Node]
     Router -->|general| Response[Response Generation]
     
-    OCR -->|conditional| Record
-    OCR -->|conditional| Response
-    
-    Record -->|conditional| Retrieval
-    Record -->|conditional| Response
-    
     Retrieval -->|found| Response
     Retrieval -->|not found| Fallback[Fallback Response]
-    Fallback --> Response
+    Fallback --> Result
     
+    Router -->|error| Error
+    Retrieval -->|error| Error
     Response -->|error| Error[Handle Error]
     Response --> OutputGuard[Output Guard]
     
@@ -164,8 +158,8 @@ uv run python -m src.telegram_bot.polling
 | Method | Endpoint | Description |
 |--------|----------|-------------|
 | `GET` | `/health` | API and dependency health |
-| `POST` | `/chat` | Chat request, optionally with turn-only file context |
-| `POST` | `/chat/stream` | Streaming chat (SSE), optionally with files |
+| `POST` | `/chat` | Text-only chat request |
+| `POST` | `/chat/stream` | Text-only streaming chat (SSE) |
 | `POST` | `/chat/{thread_id}/cancel` | Stop an HTTP, SSE, or WebSocket chat run |
 | `POST` | `/upload` | Upload and ingest documents into the shared index |
 | `GET` | `/documents` | List ingested documents |
@@ -373,7 +367,7 @@ src/
     ├── cache.py             # Redis integration
     ├── state.py             # Core data models
     ├── nodes/               # LangGraph node implementations
-    ├── tools/               # OCR, student, and vector-store tools
+    ├── tools/               # OCR, document, and vector-store tools
     └── vector_store/        # Qdrant operations
 ```
 

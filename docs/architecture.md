@@ -20,8 +20,6 @@ flowchart TB
         Fallback[Fallback Response Node]
         ErrorNode[Error Handler Node]
         OutputGuard[Output Guard]
-        DocProcessor[Document Processor]
-        StudentHandler[Student Record Handler]
     end
 
     subgraph Services["Service Layer"]
@@ -44,6 +42,13 @@ flowchart TB
     Graph --> Services
     Services --> Infra
 ```
+
+Chat accepts text only across REST, SSE, WebSocket, CLI, and Telegram. Personal
+student record lookup is unavailable. Document OCR and indexing run separately
+through `POST /upload`, outside the chat workflow.
+
+Empty retrieval ends the turn with a fallback reply. Workflow errors end the
+run with a client-safe message and a failed status.
 
 ## Request Lifecycle
 
@@ -105,7 +110,7 @@ for run-ID checks and cooperative-cancellation limits.
 
 Default in-memory checkpointers share the factory in `src/graphs/checkpointing.py`.
 Its `JsonPlusSerializer` explicitly allows PASsistant's state models, including
-`Citation`, `DocumentUpload`, and `StudentRecord`. Checkpoint reads preserve these
+`Citation`. Checkpoint reads preserve these
 types without unregistered-type warnings, including with
 `LANGGRAPH_STRICT_MSGPACK=true`. Caller-injected checkpointers retain their own
 serializer configuration.

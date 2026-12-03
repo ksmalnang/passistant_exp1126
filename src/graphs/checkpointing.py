@@ -9,7 +9,6 @@ from src.utils.state import (
     DocumentType,
     DocumentUpload,
     ProcessingStatus,
-    StudentRecord,
 )
 
 
@@ -23,7 +22,6 @@ def create_checkpointer() -> InMemorySaver:
                 DocumentType,
                 DocumentUpload,
                 ProcessingStatus,
-                StudentRecord,
             )
         )
     )

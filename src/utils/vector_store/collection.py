@@ -6,11 +6,13 @@ from typing import Any, Literal
 from qdrant_client import QdrantClient
 from qdrant_client.http.models import (
     Distance,
+    ExtendedPointId,
     FieldCondition,
     Filter,
     MatchValue,
     Modifier,
     SparseVectorParams,
+    UpdateStatus,
     VectorParams,
 )
 
@@ -207,6 +209,8 @@ class CollectionOperations:
 
     def find_document_ids_by_filename(self, filename: str) -> set[str]:
         """Return the set of document IDs whose chunks carry the given filename."""
+        if not self.client.collection_exists(self.collection_name):
+            return set()
         ids: set[str] = set()
         offset = None
         while True:
@@ -227,12 +231,35 @@ class CollectionOperations:
                 break
         return ids
 
+    def list_document_point_ids(self, document_id: str) -> list[ExtendedPointId]:
+        """List the Qdrant point IDs currently associated with a document."""
+        document_filter = Filter(
+            must=[FieldCondition(key="document_id", match=MatchValue(value=document_id))]
+        )
+        ids: list[ExtendedPointId] = []
+        offset = None
+        while True:
+            points, offset = self.client.scroll(
+                collection_name=self.collection_name,
+                scroll_filter=document_filter,
+                limit=100,
+                with_payload=False,
+                offset=offset,
+            )
+            ids.extend(point.id for point in points)
+            if offset is None:
+                return ids
+
     def delete_document_chunks(self, document_id: str) -> None:
         """Delete all Qdrant points associated with the given document ID."""
-        self.client.delete(
+        if not self.client.collection_exists(self.collection_name):
+            return
+        result = self.client.delete(
             collection_name=self.collection_name,
             points_selector=Filter(
                 must=[FieldCondition(key="document_id", match=MatchValue(value=document_id))]
             ),
             wait=True,
         )
+        if result.status != UpdateStatus.COMPLETED:
+            raise TimeoutError(f"Qdrant did not complete the deletion ({result.status}).")

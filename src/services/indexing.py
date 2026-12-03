@@ -8,9 +8,11 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import tiktoken
-from qdrant_client.http.models import PointStruct
+from qdrant_client.http.exceptions import ApiException
+from qdrant_client.http.models import ExtendedPointId, PointStruct, UpdateStatus
+from tenacity import retry, retry_if_exception_type, stop_after_attempt
 
-from src.clients.redis import RedisCache, get_cache
+from src.clients.redis import RedisCache, get_cache, invalidate_search_cache
 from src.config import get_settings
 from src.services.chunking import split_token_spans
 from src.services.document_locks import knowledge_base_lock
@@ -126,16 +128,19 @@ class DocumentIndexingService:
         )
 
         self._vs.ensure_collection()
-        # Chunks and embeddings are ready before old points are removed, so a
-        # failure during embedding cannot delete the previous index in place.
         points = await self._build_points(chunks, document)
         with knowledge_base_lock:
-            if replace_existing:
-                self._vs.delete_document_chunks(document.document_id)
-            self._upsert_points(points)
-            graph_issues = self._sync_graph(document.document_id, points)
+            try:
+                if replace_existing:
+                    self._replace_points(document.document_id, points)
+                else:
+                    self._upsert_points(points)
+                graph_issues = self._sync_graph(document.document_id, points)
+            finally:
+                invalidate_search_cache(self._cache)
 
-        self._invalidate_document_cache(document.document_id)
+        self._cache.add_to_set("indexed_documents", document.document_id, ttl_seconds=0)
+        self._cache.delete_prefix(f"doc:{document.document_id}:")
 
         indexed_chars = sum(len(chunk.text) for chunk in chunks)
         logger.info(
@@ -299,22 +304,39 @@ class DocumentIndexingService:
         batch_size = 64
         for batch_start in range(0, len(points), batch_size):
             batch = points[batch_start : batch_start + batch_size]
-            self._vs.client.upsert(
+            result = self._vs.client.upsert(
                 collection_name=self._vs.collection_name,
                 points=batch,
                 wait=True,
             )
+            if result.status != UpdateStatus.COMPLETED:
+                raise TimeoutError(f"Qdrant did not complete the upsert ({result.status}).")
 
-    def _invalidate_document_cache(self, document_id: str) -> None:
-        """Invalidate cached search results that may reference this document.
+    def _replace_points(self, document_id: str, points: list[PointStruct]) -> None:
+        previous_ids = self._vs.list_document_point_ids(document_id)
+        try:
+            self._upsert_points(points)
+        except Exception:
+            # Point IDs belong to this attempt, including batches with an unknown outcome.
+            try:
+                self._delete_points([point.id for point in points])
+            except Exception:
+                logger.exception("Could not remove partial reindex points for %s", document_id)
+            raise
 
-        Performs both the legacy blanket invalidation and a per-document
-        invalidation by tracking indexed document IDs in a Redis set.
-        """
-        # Blanket search cache invalidation (existing behaviour)
-        self._cache.delete_prefix("search:")
+        if previous_ids:
+            self._delete_points(previous_ids)
 
-        # Track indexed document for future granular invalidation
-        self._cache.add_to_set("indexed_documents", document_id, ttl_seconds=0)
-        # Delete any per-document cache entries
-        self._cache.delete_prefix(f"doc:{document_id}:")
+    @retry(
+        stop=stop_after_attempt(2),
+        retry=retry_if_exception_type((ApiException, OSError)),
+        reraise=True,
+    )
+    def _delete_points(self, point_ids: list[ExtendedPointId]) -> None:
+        result = self._vs.client.delete(
+            collection_name=self._vs.collection_name,
+            points_selector=point_ids,
+            wait=True,
+        )
+        if result.status != UpdateStatus.COMPLETED:
+            raise TimeoutError(f"Qdrant did not complete the deletion ({result.status}).")

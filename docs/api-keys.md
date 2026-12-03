@@ -60,7 +60,7 @@ This document provides step-by-step instructions on how to acquire and configure
 
 ## 4. Telegram Bot Token (Telegram client - Optional)
 
-- **Purpose**: Connects the chatbot workflow to a Telegram bot client for direct messaging and photo uploads.
+- **Purpose**: Connects the chatbot workflow to a Telegram bot client for text messaging.
 - **How to obtain**:
   1. Open Telegram and search for [@BotFather](https://t.me/BotFather) (ensure it has the official verification badge).
   2. Send `/newbot` to start the creation process.

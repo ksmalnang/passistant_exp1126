@@ -26,9 +26,9 @@ metric produced a score, as implemented in `src/eval/reporting.py`.
 
 ## Dataset provenance
 
-The repository's original fixtures under `tests/fixtures/` use the legacy
+The repository's original fixtures under `tests/fixtures/legacy/` use the legacy
 `id/question/contexts/answer/ground_truth` schema. They are preserved unchanged.
-`scripts/convert_legacy_testset.py` converts them to the current schema without editing any
+`scripts/eval_tools/convert_legacy_testset.py` converts them to the current schema without editing any
 question or answer:
 
 | file | samples | origin |
@@ -37,7 +37,7 @@ question or answer:
 | `d2_legacy35_v1.jsonl` | 35 | `ragas_dataset_15.jsonl` |
 | `public_beta_v1.jsonl` | 65 | union of both, ids namespaced |
 
-`scripts/apply_reference_corrections.py` produced `public_beta_v1_1.jsonl` with five
+`scripts/eval_tools/apply_reference_corrections.py` produced `public_beta_v1_1.jsonl` with five
 references corrected against the raw OCR text (d1-03, d2-03, d2-08, d2-05, d2-15).
 
 ## Instrumentation fixes made before the baseline

@@ -29,7 +29,7 @@ MULTI_HOP_MARKERS = (
 
 
 class GraphExpander:
-    """Expand vector seeds through Neo4j entities without displacing strong direct evidence."""
+    """Propose graph candidate IDs while preserving all direct retrieval candidates."""
 
     def __init__(self, store: GraphStore, settings: Any):
         self._store = store
@@ -69,7 +69,8 @@ class GraphExpander:
             return results, trace
 
         started = time.perf_counter()
-        seed_ids = [str(result["chunk_id"]) for result in results if result.get("chunk_id")]
+        existing_ids = [str(result["chunk_id"]) for result in results if result.get("chunk_id")]
+        seed_ids = existing_ids[: self._settings.GRAPH_RAG_SEED_CHUNKS]
         if not seed_ids:
             return results, trace
         try:
@@ -107,13 +108,10 @@ class GraphExpander:
                 {entity["entity_id"] for entity in seeds}
                 | {entity["entity_id"] for entity in expanded}
             )
-            extra_limit = min(
-                self._settings.GRAPH_RAG_MAX_EXTRA_CHUNKS,
-                max(0, top_k - 1),
-            )
+            extra_limit = self._settings.GRAPH_RAG_MAX_EXTRA_CHUNKS
             extra_chunks = self._store.chunks_for_entities(
                 entity_ids=candidate_ids,
-                exclude_chunk_ids=seed_ids,
+                exclude_chunk_ids=existing_ids,
                 limit=extra_limit,
             )
         except Exception as exc:
@@ -133,39 +131,28 @@ class GraphExpander:
         if not extra_chunks:
             return results, trace
 
-        seeds_kept = max(1, top_k - len(extra_chunks))
-        kept = results[:seeds_kept]
-        lowest = min(float(result.get("score") or 0.0) for result in kept)
         graph_results: list[dict[str, Any]] = []
         for chunk in extra_chunks:
-            if not chunk.get("text"):
-                continue
             graph_results.append(
                 {
                     "chunk_id": chunk["chunk_id"],
-                    "text": chunk["text"],
-                    "filename": chunk.get("filename"),
-                    "document_id": chunk.get("document_id"),
-                    "source_locations": [{"page": chunk.get("page")}]
-                    if chunk.get("page") is not None
-                    else [],
-                    "score": lowest * 0.5,
-                    "final_score": lowest * 0.5,
                     "origin": "graph",
                     "graph_entities": chunk.get("entities") or [],
                     "graph_shared": chunk.get("shared") or 0,
                 }
             )
-        merged = kept + graph_results
+        merged = results + graph_results
         trace["graph_chunk_ids"] = [chunk["chunk_id"] for chunk in graph_results]
-        returned = merged[:top_k]
-        trace["returned"] = len(returned)
-        return returned, trace
+        trace["returned"] = len(merged)
+        return merged, trace
 
 
 def build_graph_expander(settings: Any) -> GraphExpander | None:
     """Build the expander only when graph retrieval is enabled and configured."""
     if not settings.GRAPH_RAG_ENABLED:
+        return None
+    if settings.RETRIEVAL_STRATEGY != "reranker":
+        logger.warning("Graph candidate selection requires RETRIEVAL_STRATEGY=reranker")
         return None
     if not settings.NEO4J_PASSWORD:
         logger.warning("GRAPH_RAG_ENABLED is true but NEO4J_PASSWORD is unset")

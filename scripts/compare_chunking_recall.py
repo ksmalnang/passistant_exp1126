@@ -455,7 +455,9 @@ def main() -> None:
         "--dataset", type=Path, default=Path("tests/fixtures/eval/public_beta_v1_2.jsonl")
     )
     parser.add_argument(
-        "--output", type=Path, default=Path("experiments/chunking_recall_comparison.md")
+        "--output",
+        type=Path,
+        default=Path("experiments/archive/2026-11_chunking/chunking_recall_comparison.md"),
     )
     parser.add_argument(
         "--run", action="store_true", help="Call embedding/reranker APIs and compare both indices"

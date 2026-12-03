@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import logging
-from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -20,14 +19,6 @@ from src.utils.state import DocumentUpload, OCRResult, ProcessingStatus
 logger = logging.getLogger(__name__)
 
 
-@dataclass(slots=True)
-class DocumentProcessingResult:
-    """Outcome for a batch of pending document operations."""
-
-    processed_documents: list[DocumentUpload]
-    errors: list[str]
-
-
 class DocumentProcessingService:
     """Process stored documents through OCR."""
 
@@ -36,36 +27,6 @@ class DocumentProcessingService:
         text_extractor: DocumentTextExtractor,
     ):
         self._text_extractor = text_extractor
-
-    async def process_pending_documents(
-        self,
-        documents: list[DocumentUpload],
-    ) -> DocumentProcessingResult:
-        """Process a batch of pending documents."""
-        processed: list[DocumentUpload] = []
-        errors: list[str] = []
-
-        for document in documents:
-            try:
-                await self.process_document(document)
-                processed.append(document)
-                logger.info(
-                    "Document processed successfully",
-                    extra={
-                        "document_id": document.document_id,
-                        "quality_score": document.text_quality_score,
-                    },
-                )
-            except Exception as exc:
-                document.processing_status = ProcessingStatus.FAILED
-                document.processing_error = str(exc)
-                errors.append(f"{document.filename}: {exc}")
-                logger.error("Document processing failed: %s", exc)
-
-        return DocumentProcessingResult(
-            processed_documents=processed,
-            errors=errors,
-        )
 
     async def process_document(self, document: DocumentUpload) -> OCRResult:
         """Process a single document in place and return the raw OCR result."""
@@ -120,13 +81,23 @@ class DocumentIngestionService:
         document = self.prepare_upload(file_bytes, filename)
         result = await self._processor.process_document(document)
         self._write_ocr_cache(document, result)
-        if self._indexer is not None and document.extracted_text:
+        if self._indexer is not None:
+            if not (document.extracted_text or "").strip():
+                document.processing_status = ProcessingStatus.FAILED
+                document.processing_error = "No extracted text available for indexing."
+                return document
             result_indexing = await self._indexer.index_document(document)
             document.ingestion_report = {
                 "chunk_count": result_indexing.chunk_count,
                 "indexed_chars": result_indexing.indexed_chars,
                 "issues": result_indexing.issues,
             }
+            if result_indexing.chunk_count == 0:
+                document.processing_status = ProcessingStatus.FAILED
+                document.processing_error = (
+                    " ".join(result_indexing.issues) or "No chunks were indexed."
+                )
+                return document
             logger.info(
                 "Document indexed into vector store",
                 extra={

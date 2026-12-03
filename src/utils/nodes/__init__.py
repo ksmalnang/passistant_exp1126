@@ -8,7 +8,6 @@ __all__ = [
     "ResponseNode",
     "RetrievalNode",
     "RouterNode",
-    "StudentRecordNode",
 ]
 
 if TYPE_CHECKING:
@@ -17,7 +16,6 @@ if TYPE_CHECKING:
     from src.utils.nodes.response import ResponseNode
     from src.utils.nodes.retrieval import RetrievalNode
     from src.utils.nodes.router import RouterNode
-    from src.utils.nodes.student_record import StudentRecordNode
 
 
 def __getattr__(name: str):
@@ -42,8 +40,4 @@ def __getattr__(name: str):
         from src.utils.nodes.router import RouterNode
 
         return RouterNode
-    if name == "StudentRecordNode":
-        from src.utils.nodes.student_record import StudentRecordNode
-
-        return StudentRecordNode
     raise AttributeError(name)

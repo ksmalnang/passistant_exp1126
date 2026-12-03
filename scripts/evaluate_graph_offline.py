@@ -1,13 +1,14 @@
-"""Offline diagnostic for graph expansion using stored baseline contexts.
+"""Graph retrieval diagnostic using stored baseline contexts and the live index.
 
 This does not replace the RAGAS judge. It measures how many source chunks graph
 expansion adds and whether those chunks improve a lexical coverage proxy for the
-reference answer.
+reference answer. Reranking uses the configured provider and can incur API costs.
 """
 
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import re
 from pathlib import Path
@@ -16,6 +17,7 @@ from typing import Any
 from src.config import get_settings
 from src.graph.expand import GraphExpander
 from src.graph.store import GraphStore
+from src.utils.vector_store import VectorStoreTools
 
 TOKEN_RE = re.compile(r"[a-z0-9]+")
 STOPWORDS = {
@@ -53,7 +55,7 @@ def coverage(reference: str, contexts: list[str]) -> float:
     return len(reference_tokens & context_tokens) / len(reference_tokens)
 
 
-def main() -> None:
+async def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--report", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
@@ -67,6 +69,7 @@ def main() -> None:
     if not settings.NEO4J_PASSWORD:
         raise SystemExit("NEO4J_PASSWORD is required")
     settings.GRAPH_RAG_ENABLED = True
+    settings.RETRIEVAL_STRATEGY = "reranker"
     settings.GRAPH_RAG_ROUTING = args.routing
     settings.GRAPH_RAG_MAX_EXTRA_CHUNKS = args.max_extra
     settings.GRAPH_RAG_MAX_HOPS = args.max_hops
@@ -78,6 +81,7 @@ def main() -> None:
         timeout_seconds=settings.GRAPH_RAG_TIMEOUT_SECONDS,
     )
     expander = GraphExpander(store, settings)
+    vector_store = VectorStoreTools()
     report = json.loads(args.report.read_text(encoding="utf-8"))
     rows: list[dict[str, Any]] = []
     for sample in report["samples"]:
@@ -94,7 +98,15 @@ def main() -> None:
             for index, chunk in enumerate(chunks)
             if chunk.get("chunk_id")
         ]
-        expanded, trace = expander.expand(sample["user_input"], seeds, args.top_k)
+        candidates, trace = expander.expand(sample["user_input"], seeds, args.top_k)
+        proposed = {c["chunk_id"]: c for c in candidates if c.get("origin") == "graph"}
+        hydrated = await vector_store.fetch_chunks(list(proposed))
+        expanded = (
+            await vector_store.rank_candidates(
+                sample["user_input"],
+                seeds + [{**proposed[c["chunk_id"]], **c} for c in hydrated],
+            )
+        )[: args.top_k]
         graph_contexts = [chunk["text"] for chunk in expanded if chunk.get("origin") == "graph"]
         rows.append(
             {
@@ -127,4 +139,4 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    asyncio.run(main())

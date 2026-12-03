@@ -117,10 +117,13 @@ async def test_unit_neighbors_preserve_ranked_seeds_and_skip_unavailable_positio
     assert "origin" not in expanded[1]
 
 
+@pytest.mark.parametrize("token_budget", [8192, 4, 1])
 async def test_unit_retrieval_adds_neighbors_after_final_reranked_top_k(
     store: VectorStoreTools,
     monkeypatch: pytest.MonkeyPatch,
+    token_budget: int,
 ) -> None:
+    monkeypatch.setattr(get_settings(), "RETRIEVAL_CONTEXT_TOKEN_BUDGET", token_budget)
     reranker = Mock()
     reranker.rerank.side_effect = lambda *, query, documents: [
         {"a excerpt 1": 0.9, "a excerpt 4": 0.8}.get(text, -0.2) for text in documents
@@ -129,6 +132,7 @@ async def test_unit_retrieval_adds_neighbors_after_final_reranked_top_k(
     node = RetrievalNode(retriever=store, llm_provider=lambda: None)
     node.top_k = 1
     node.max_query_variants = 1
+    node.candidate_multiplier = 8
     state = AgentState(
         current_intent="query_document", requires_retrieval=True, retrieval_query="pendaftaran"
     )
@@ -136,13 +140,21 @@ async def test_unit_retrieval_adds_neighbors_after_final_reranked_top_k(
     update = await node.run(state)
 
     assert "error" not in update
-    assert [chunk["chunk_id"] for chunk in update["retrieved_chunks"]] == [
+    expected = [
         "a:chunk:1",
         "a:chunk:0",
         "a:chunk:2",
     ]
-    assert update["retrieved_chunks"][0]["chunk_index"] == 1
-    assert update["retrieved_chunks"][0]["reranker_score"] == 0.9
+    if token_budget == 4:
+        expected = expected[:1]
+    elif token_budget == 1:
+        expected = []
+        assert update["response_confidence"] == 0.0
+        assert update["retrieval_warning"] is not None
+    assert [chunk["chunk_id"] for chunk in update["retrieved_chunks"]] == expected
+    if expected:
+        assert update["retrieved_chunks"][0]["chunk_index"] == 1
+        assert update["retrieved_chunks"][0]["reranker_score"] == 0.9
     reranker.rerank.assert_called_once()
     assert len(reranker.rerank.call_args.kwargs["documents"]) == 8
 

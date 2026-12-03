@@ -10,7 +10,7 @@ from langchain_core.embeddings import Embeddings
 from qdrant_client import QdrantClient
 from qdrant_client.http.models import FieldCondition, Filter, MatchAny, MatchValue, SparseVector
 
-from src.clients.redis import RedisCache
+from src.clients.redis import RedisCache, search_cache_revision
 from src.utils.state import DocumentType
 
 logger = logging.getLogger(__name__)
@@ -67,16 +67,20 @@ class SearchOperations:
         """
         query_embedding = await self._get_embeddings().aembed_query(query)
         await asyncio.to_thread(self._ensure_collection_for_vector_size, len(query_embedding))
-        cache_key = self._build_search_cache_key(
-            query=query,
-            document_type=document_type,
-            top_k=top_k,
-            score_threshold=score_threshold,
-        )
-        cached_results = await asyncio.to_thread(self.cache.get_json, cache_key)
-        if cached_results is not None:
-            logger.debug("Returning cached retrieval results for %s", cache_key)
-            return cached_results
+        revision = await asyncio.to_thread(search_cache_revision, self.cache)
+        cache_key = None
+        if revision is not None:
+            cache_key = self._build_search_cache_key(
+                query=query,
+                document_type=document_type,
+                top_k=top_k,
+                score_threshold=score_threshold,
+                revision=revision,
+            )
+            cached_results = await asyncio.to_thread(self.cache.get_json, cache_key)
+            if cached_results is not None:
+                logger.debug("Returning cached retrieval results for %s", cache_key)
+                return cached_results
 
         limited = await self._search_one(
             query=query,
@@ -85,7 +89,8 @@ class SearchOperations:
             top_k=top_k,
             score_threshold=score_threshold,
         )
-        await asyncio.to_thread(self.cache.set_json, cache_key, limited)
+        if cache_key is not None:
+            await asyncio.to_thread(self.cache.set_json, cache_key, limited)
         return limited
 
     async def search_many(
@@ -94,10 +99,13 @@ class SearchOperations:
         document_type: DocumentType | None = None,
         top_k: int = 5,
         score_threshold: float = 0.2,
+        *,
+        rerank: bool = True,
     ) -> list[list[dict]]:
-        """Retrieve results for several query variants using one batched embedding call."""
+        """Retrieve query variants, optionally deferring reranking to the merged pool."""
         embeddings = await self._get_embeddings().aembed_documents(queries)
         await asyncio.to_thread(self._ensure_collection_for_vector_size, len(embeddings[0]))
+        revision = await asyncio.to_thread(search_cache_revision, self.cache)
         query_filter = self._build_document_filter(document_type)
         cache_keys = [
             self._build_search_cache_key(
@@ -105,14 +113,18 @@ class SearchOperations:
                 document_type=document_type,
                 top_k=top_k,
                 score_threshold=score_threshold,
+                revision=revision,
+                rerank=rerank,
             )
+            if revision is not None
+            else None
             for query in queries
         ]
 
         resolved: dict[int, list[dict]] = {}
         misses: list[int] = []
         for index, cache_key in enumerate(cache_keys):
-            cached = await asyncio.to_thread(self.cache.get_json, cache_key)
+            cached = await asyncio.to_thread(self.cache.get_json, cache_key) if cache_key else None
             if cached is None:
                 misses.append(index)
             else:
@@ -127,15 +139,87 @@ class SearchOperations:
                         query_filter=query_filter,
                         top_k=top_k,
                         score_threshold=score_threshold,
+                        rerank=rerank,
                     )
                     for index in misses
                 ]
             )
             for index, found in zip(misses, fetched, strict=True):
-                await asyncio.to_thread(self.cache.set_json, cache_keys[index], found)
+                if cache_key := cache_keys[index]:
+                    await asyncio.to_thread(self.cache.set_json, cache_key, found)
                 resolved[index] = found
 
         return [resolved[index] for index in range(len(queries))]
+
+    async def rank_candidates(
+        self, query: str, results: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """Apply the configured ranking and filter to one merged candidate pool."""
+        return self._filter_final_results(await self._rerank_results(query, results))
+
+    async def fetch_chunks(self, chunk_ids: list[str]) -> list[dict[str, Any]]:
+        """Read current Qdrant payloads, preserving requested order and source metadata."""
+        if not chunk_ids:
+            return []
+        query_filter = Filter(must=[FieldCondition(key="chunk_id", match=MatchAny(any=chunk_ids))])
+        found: dict[str, dict[str, Any]] = {}
+        offset = None
+        while True:
+            points, offset = await asyncio.to_thread(
+                self.client.scroll,
+                collection_name=self.collection_name,
+                scroll_filter=query_filter,
+                limit=100,
+                with_payload=True,
+                with_vectors=False,
+                offset=offset,
+            )
+            for point in points:
+                payload = point.payload or {}
+                if payload.get("chunk_id") and payload.get("text"):
+                    found[str(payload["chunk_id"])] = dict(payload)
+            if offset is None:
+                break
+        return [found[chunk_id] for chunk_id in dict.fromkeys(chunk_ids) if chunk_id in found]
+
+    async def retain_current_chunks(self, chunks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Keep prior evidence only while the cited text and pages still exist in Qdrant."""
+        chunk_ids = list({str(chunk["chunk_id"]) for chunk in chunks if chunk.get("chunk_id")})
+        if not chunk_ids:
+            return []
+
+        query_filter = Filter(must=[FieldCondition(key="chunk_id", match=MatchAny(any=chunk_ids))])
+        payloads: dict[tuple[str | None, str | None], list[dict[str, Any]]] = {}
+        offset = None
+        while True:
+            points, offset = await asyncio.to_thread(
+                self.client.scroll,
+                collection_name=self.collection_name,
+                scroll_filter=query_filter,
+                limit=100,
+                with_payload=["document_id", "chunk_id", "text", "source_locations"],
+                with_vectors=False,
+                offset=offset,
+            )
+            for point in points:
+                payload = point.payload or {}
+                key = (payload.get("document_id"), payload.get("chunk_id"))
+                payloads.setdefault(key, []).append(payload)
+            if offset is None:
+                break
+
+        current = []
+        for chunk in chunks:
+            key = (chunk.get("document_id"), chunk.get("chunk_id"))
+            candidates = payloads.get(key, [])
+            source_locations = chunk.get("source_locations") or []
+            if any(
+                candidate.get("text") == chunk.get("text")
+                and (candidate.get("source_locations") or []) == source_locations
+                for candidate in candidates
+            ):
+                current.append(chunk)
+        return current
 
     async def expand_neighbors(self, results: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Append existing ±1 chunks from the same document, preserving seed ranking.
@@ -208,6 +292,7 @@ class SearchOperations:
         query_filter: Filter | None,
         top_k: int,
         score_threshold: float,
+        rerank: bool = True,
     ) -> list[dict[str, Any]]:
         """Rank one query variant through first stage, hydration, and second stage."""
         results = await self._search_candidates(
@@ -223,8 +308,9 @@ class SearchOperations:
             key=lambda item: item["score"],
             reverse=True,
         )
-        reranked = await self._rerank_results(query, ordered)
-        return self._filter_final_results(reranked)[:top_k]
+        if not rerank:
+            return ordered[:top_k]
+        return (await self.rank_candidates(query, ordered))[:top_k]
 
     def _hydrate_results(self, results: list[Any]) -> dict[str, dict[str, Any]]:
         """Build a flat map of result ID → chunk result."""
@@ -281,7 +367,7 @@ class SearchOperations:
         results: list[dict[str, Any]],
     ) -> list[dict[str, Any]]:
         """Apply a second-stage cross-encoder reranker when configured."""
-        if self.retrieval_strategy != "reranker" or len(results) < 2:
+        if self.retrieval_strategy != "reranker" or not results:
             return results
 
         documents = [self._build_reranker_document(result) for result in results]
@@ -365,13 +451,15 @@ class SearchOperations:
         document_type: DocumentType | None,
         top_k: int,
         score_threshold: float,
+        revision: str,
+        rerank: bool = True,
     ) -> str:
         """Build a stable Redis key for retrieval results."""
         digest = hashlib.sha256(
             (
                 f"{self.collection_name}|{query}|{document_type.value if document_type else 'all'}|"
                 f"{top_k}|{score_threshold}|{self.retrieval_strategy}|"
-                f"{self._SEARCH_RESULT_SCHEMA_VERSION}|"
+                f"{self._SEARCH_RESULT_SCHEMA_VERSION}|{revision}|{rerank}|"
                 f"{self.reranker_model or 'none'}|{self.reranker_base_url or 'local'}|"
                 f"{self.reranker_candidate_multiplier}|"
                 f"{self._supports_bm25_vectors()}|{self._RRF_RANK_CONSTANT}|"

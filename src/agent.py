@@ -1,5 +1,5 @@
 """
-Academic Services and Student Records Chatbot - Main Agent Entry Point
+Academic Services Chatbot - Main Agent Entry Point
 
 This module provides the primary interface for running the LangGraph agent.
 It handles configuration, compilation, and execution of the chatbot workflow.
@@ -9,7 +9,7 @@ Usage:
     from src.agent import PASsistantAgent
 
     agent = PASsistantAgent()
-    result = await agent.chat("Upload this transcript", files=[("transcript.pdf", bytes)])
+    result = await agent.chat("Apa syarat kelulusan?")
 
     # LangGraph deployment (langgraph.json entry point)
     from src.agent import compiled_app
@@ -20,11 +20,10 @@ import asyncio
 import logging
 import uuid
 from collections.abc import AsyncIterator, Callable
-from pathlib import Path
 from typing import Any, Optional
 
 from langchain_core.callbacks import UsageMetadataCallbackHandler
-from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.checkpoint.memory import InMemorySaver
 
 from src.config import configure_logging, get_settings
@@ -32,7 +31,7 @@ from src.graphs.checkpointing import create_checkpointer
 from src.graphs.workflow import compile_app, get_compiled_app
 from src.services.contracts import AgentStreamUpdate
 from src.telemetry import current_run
-from src.utils.nodes.document_processing import DocumentProcessingNode, get_document_processor
+from src.utils.nodes.error_handler import safe_error_message
 from src.utils.state import AgentState
 
 configure_logging()
@@ -57,30 +56,12 @@ def _message_content_to_text(content: Any) -> str:
 
 
 class PASsistantAgent:
-    """
-    High-level interface for the academic services and student records chatbot.
-
-    Encapsulates the LangGraph workflow and provides clean methods
-    for common operations like chatting and document uploads.
-
-    Example:
-        agent = PASsistantAgent()
-
-        # Simple chat
-        response = await agent.chat("What is John's GPA?")
-
-        # Upload and process document
-        response = await agent.chat(
-            "Process this transcript",
-            files=[("john_transcript.pdf", file_bytes)]
-        )
-    """
+    """Session-backed text chat for academic services and indexed documents."""
 
     def __init__(
         self,
         session_id: Optional[str] = None,
         app_factory: Callable[..., Any] | None = None,
-        document_processor: DocumentProcessingNode | None = None,
         checkpointer: InMemorySaver | None = None,
     ):
         """
@@ -89,7 +70,6 @@ class PASsistantAgent:
         Args:
             session_id: Optional session identifier for persistence
             app_factory: Optional graph factory; the process-wide app is reused by default
-            document_processor: Optional document processor override
             checkpointer: Optional checkpointer; forces a dedicated compiled app
         """
         self.settings = get_settings()
@@ -102,8 +82,6 @@ class PASsistantAgent:
             self.checkpointer = checkpointer or create_checkpointer()
             self.app = graph_factory(checkpointer=self.checkpointer)
 
-        self.doc_processor = document_processor or get_document_processor()
-
         logger.info("Agent initialized with session: %s", self.session_id)
 
     @property
@@ -114,37 +92,33 @@ class PASsistantAgent:
     async def chat(
         self,
         message: str,
-        files: Optional[list[tuple[str, bytes]]] = None,
     ) -> str:
         """
-        Send a message to the agent with optional file uploads.
+        Send a text message to the agent.
 
         Args:
             message: User message text
-            files: Optional list of (filename, file_bytes) tuples to upload
 
         Returns:
             Agent response text
         """
-        final_state = await self.chat_with_state(message, files=files)
+        final_state = await self.chat_with_state(message)
         return self._extract_response_text(final_state)
 
     async def chat_with_state(
         self,
         message: str,
-        files: Optional[list[tuple[str, bytes]]] = None,
     ) -> AgentState:
         """
         Run one chat turn and return the final workflow state.
 
         Args:
             message: User message text
-            files: Optional list of (filename, file_bytes) tuples to upload
 
         Returns:
             Final agent state after graph execution
         """
-        state = self._build_initial_state(message, files)
+        state = self._build_initial_state(message)
         config = self._build_run_config()
 
         try:
@@ -156,17 +130,17 @@ class PASsistantAgent:
 
         except Exception as exc:
             logger.error("Agent execution failed: %s", exc, exc_info=True)
+            message = safe_error_message(str(exc))
             return AgentState(
                 session_id=self.session_id,
                 messages=state.messages,
-                error=str(exc),
-                draft_response=f"I encountered an error: {str(exc)}. Please try again.",
+                error=message,
+                draft_response=message,
             )
 
     async def stream_chat(
         self,
         message: str,
-        files: Optional[list[tuple[str, bytes]]] = None,
     ) -> AsyncIterator[AgentStreamUpdate]:
         """
         Stream agent responses for real-time updates.
@@ -175,34 +149,20 @@ class PASsistantAgent:
 
         Args:
             message: User message text
-            files: Optional list of (filename, file_bytes) tuples
 
         Yields:
-            Structured status, answer-token, and final-state updates
+            Structured status and final-state updates
         """
-        state = self._build_initial_state(message, files)
+        state = self._build_initial_state(message)
         config = self._build_run_config()
         state_snapshot = state.model_dump()
 
         try:
-            async for mode, payload in self.app.astream(
+            async for payload in self.app.astream(
                 state.model_dump(),
                 config=config,
-                stream_mode=["updates", "messages"],
+                stream_mode="updates",
             ):
-                if mode == "messages":
-                    chunk, metadata = payload
-                    # A complete AIMessage repeats the state message the response
-                    # node already returned; only incremental chunks are new text.
-                    if not isinstance(chunk, AIMessageChunk):
-                        continue
-                    if metadata.get("langgraph_node") != "generate_response":
-                        continue
-                    token = _message_content_to_text(chunk.content)
-                    if token:
-                        yield AgentStreamUpdate(kind="token", text=token)
-                    continue
-
                 if not isinstance(payload, dict):
                     continue
 
@@ -221,11 +181,12 @@ class PASsistantAgent:
             yield AgentStreamUpdate(kind="final", state=final_state)
         except Exception as exc:
             logger.error("Agent streaming failed: %s", exc, exc_info=True)
+            message = safe_error_message(str(exc))
             self._merge_state_snapshot(
                 state_snapshot,
                 {
-                    "error": str(exc),
-                    "draft_response": f"I encountered an error: {str(exc)}. Please try again.",
+                    "error": message,
+                    "draft_response": message,
                 },
             )
             yield AgentStreamUpdate(kind="final", state=AgentState(**state_snapshot))
@@ -233,27 +194,11 @@ class PASsistantAgent:
     def _build_initial_state(
         self,
         message: str,
-        files: Optional[list[tuple[str, bytes]]],
     ) -> AgentState:
         """Build the initial graph state for a chat turn."""
         state = AgentState(session_id=self.session_id)
-        self._attach_files(state, files)
         state.messages.append(HumanMessage(content=message))
         return state
-
-    def _attach_files(
-        self,
-        state: AgentState,
-        files: Optional[list[tuple[str, bytes]]],
-    ) -> None:
-        """Prepare uploaded files and attach them to state."""
-        if not files:
-            return
-
-        for filename, file_bytes in files:
-            document = self.doc_processor.prepare_upload(file_bytes, filename)
-            state.pending_documents.append(document)
-        logger.info("Prepared %s documents for upload", len(files))
 
     def _build_run_config(self) -> dict[str, Any]:
         """Build the runtime configuration for LangGraph execution."""
@@ -280,7 +225,7 @@ class PASsistantAgent:
                 state_obj = await get_state(config)  # type: ignore[reportGeneralTypeIssues]
                 values = getattr(state_obj, "values", None)
                 if isinstance(values, dict):
-                    self._merge_state_snapshot(state_snapshot, values)
+                    state_snapshot.update(values)
             except Exception:
                 logger.debug("Compiled graph does not expose aget_state() for streamed runs.")
         return AgentState(**state_snapshot)
@@ -292,7 +237,7 @@ class PASsistantAgent:
                 snapshot.setdefault("messages", [])
                 snapshot["messages"].extend(value)
                 continue
-            if key in {"citations", "retrieved_chunks", "processed_documents", "pending_documents"}:
+            if key in {"citations", "retrieved_chunks"}:
                 snapshot[key] = list(value) if isinstance(value, list) else value
                 continue
             snapshot[key] = value
@@ -323,11 +268,16 @@ compiled_app = get_compiled_app()
 # =============================================================================
 
 
-async def main() -> None:
+def main() -> None:
+    """Run the interactive console entry point."""
+    asyncio.run(_chat_loop())
+
+
+async def _chat_loop() -> None:
     """Interactive CLI for testing the agent."""
     print("=" * 60)
-    print("Academic Services and Student Records Chatbot")
-    print("Type 'quit' to exit, 'upload <filepath>' to upload a document")
+    print("Academic Services Chatbot")
+    print("Type 'quit' to exit")
     print("=" * 60)
 
     agent = PASsistantAgent()
@@ -340,28 +290,10 @@ async def main() -> None:
                 print("Goodbye!")
                 break
 
-            if user_input.lower().startswith("upload "):
-                filepath = user_input[7:].strip()
-                path = Path(filepath)
-
-                if not path.exists():
-                    print(f"File not found: {filepath}")
-                    continue
-
-                with open(path, "rb") as f:
-                    file_bytes = f.read()
-
-                print(f"Uploading {path.name}...")
-                response = await agent.chat(
-                    "Process this document",
-                    files=[(path.name, file_bytes)],
-                )
-            else:
-                response = await agent.chat(user_input)
-
+            response = await agent.chat(user_input)
             print(f"\nAssistant: {response}")
 
-        except KeyboardInterrupt:
+        except (KeyboardInterrupt, EOFError):
             print("\nGoodbye!")
             break
         except Exception as e:
@@ -369,4 +301,4 @@ async def main() -> None:
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    main()

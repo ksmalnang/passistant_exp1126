@@ -3,17 +3,20 @@
 from __future__ import annotations
 
 import hashlib
+from contextlib import closing
 from pathlib import Path
 
 import pytest
+from qdrant_client import QdrantClient, models
 
+from src.config import get_settings
 from src.services.document_locks import DocumentLockRegistry
 from src.services.document_processing import (
     DocumentIngestionService,
     DocumentProcessingService,
 )
 from src.services.indexing import DocumentIndexingService
-from src.services.ocr_cache import OCRCache
+from src.services.ocr_cache import CachedPage, OCRCache
 from src.services.reindex import (
     FAILED,
     REINDEXED,
@@ -23,17 +26,22 @@ from src.services.reindex import (
 )
 from src.utils.state import DocumentUpload
 from src.utils.tools.ocr import GLMOCRTool
+from src.utils.vector_store.collection import CollectionOperations
 from tests.doubles import (
     FakeIndexer,
     FakeTextExtractor,
     FakeUploadPreparer,
 )
+from tests.factories import seed_ocr_cache
 
 PDF_BYTES = b"%PDF-1.4 reindex payload"
 TABLE_HTML = "<table><tr><th>Nama</th><th>NIM</th></tr><tr><td>Adit</td><td>1</td></tr></table>"
 
 
 class _NoopCache:
+    def set_json(self, *args, **kwargs) -> bool:
+        return False
+
     def delete_prefix(self, prefix: str) -> None:
         pass
 
@@ -51,9 +59,12 @@ class _FakeQdrant:
         self._events = events
         self.points: list = []
 
-    def upsert(self, collection_name: str, points: list, *, wait: bool = True) -> None:
+    def upsert(
+        self, collection_name: str, points: list, *, wait: bool = True
+    ) -> models.UpdateResult:
         self.points.extend(points)
         self._events.append(("upsert", len(points)))
+        return models.UpdateResult(status=models.UpdateStatus.COMPLETED)
 
 
 class _FakeVectorStore:
@@ -76,8 +87,10 @@ class _FakeVectorStore:
     def _supports_bm25_vectors(self) -> bool:
         return False
 
-    def delete_document_chunks(self, document_id: str) -> None:
-        self._events.append(("delete", document_id))
+    def list_document_point_ids(self, document_id: str) -> list:
+        return [
+            point.id for point in self.client.points if point.payload["document_id"] == document_id
+        ]
 
 
 async def _ingest(
@@ -128,26 +141,130 @@ async def test_reindex_matches_fresh_ingest_without_ocr(
     assert reindex_indexer.replace_flags == [True]
 
 
-async def test_reindex_deletes_existing_points_before_upsert(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """replace_existing removes old points after embeddings, before upsert."""
-    events: list[tuple] = []
+@pytest.fixture
+def local_index(monkeypatch):
+    class LocalVectorStore(_FakeVectorStore):
+        list_document_point_ids = CollectionOperations.list_document_point_ids
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "GRAPH_SYNC_ENABLED", False)
+    monkeypatch.setattr(settings, "CHUNK_SIZE_TOKENS", 32)
+    monkeypatch.setattr(settings, "CHUNK_OVERLAP_TOKENS", 0)
     monkeypatch.setattr("src.services.indexing.get_cache", _NoopCache)
-    service = DocumentIndexingService(vector_store=_FakeVectorStore(events))
+    store = LocalVectorStore([])
     document = DocumentUpload(
         document_id="doc-replace",
         filename="handbook.pdf",
         file_path="data/raw/doc-replace.pdf",
         mime_type="application/pdf",
         file_size=1,
-        extracted_text="hello world",
+        extracted_text="Original policy.",
     )
+    with closing(QdrantClient(location=":memory:")) as client:
+        client.create_collection(
+            store.collection_name,
+            vectors_config=models.VectorParams(size=2, distance=models.Distance.COSINE),
+        )
+        store.client = client
+        service = DocumentIndexingService(vector_store=store)
+        yield service, client, store.collection_name, document
 
+
+@pytest.mark.parametrize(("failed_batch", "timed_out"), [(1, False), (2, False), (2, True)])
+async def test_reindex_keeps_previous_points_when_upsert_fails(
+    local_index, monkeypatch, failed_batch, timed_out
+) -> None:
+    service, client, collection, document = local_index
+    await service.index_document(document)
+    original = client.scroll(collection)[0]
+    upsert = client.upsert
+    batches = 0
+
+    def fail_one_batch(*args, **kwargs):
+        nonlocal batches
+        batches += 1
+        if batches != failed_batch:
+            return upsert(*args, **kwargs)
+        if timed_out:
+            upsert(*args, **kwargs)
+            return models.UpdateResult(status=models.UpdateStatus.WAIT_TIMEOUT)
+        raise OSError("Qdrant write failed")
+
+    document.extracted_text = "Replacement policy details.\n" * 800
+    with monkeypatch.context() as patched:
+        patched.setattr(client, "upsert", fail_one_batch)
+        with pytest.raises(OSError, match="Qdrant"):
+            await service.index_document(document, replace_existing=True)
+
+    assert batches == failed_batch
+    assert client.scroll(collection)[0] == original
+
+    document.extracted_text = "Replacement policy."
+    await service.index_document(document, replace_existing=True)
+    points, _ = client.scroll(collection)
+    assert len(points) == 1
+    assert points[0].payload["text"] == "Replacement policy."
+    assert points[0].payload["chunk_id"] == original[0].payload["chunk_id"]
+
+
+@pytest.mark.parametrize("delete_applied", [False, True])
+async def test_reindex_retries_delete_of_old_points(local_index, monkeypatch, delete_applied):
+    service, client, collection, document = local_index
+    await service.index_document(document)
+    delete = client.delete
+    attempts = 0
+
+    def timeout_once(*args, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            if delete_applied:
+                delete(*args, **kwargs)
+            raise TimeoutError("No delete confirmation")
+        return delete(*args, **kwargs)
+
+    monkeypatch.setattr(client, "delete", timeout_once)
+    document.extracted_text = "Replacement policy."
     await service.index_document(document, replace_existing=True)
 
-    assert events[0] == ("delete", "doc-replace")
-    assert events[1][0] == "upsert"
+    assert attempts == 2
+    points, _ = client.scroll(collection)
+    assert [point.payload["text"] for point in points] == ["Replacement policy."]
+
+
+async def test_reindex_reports_unusable_cache_per_document(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(get_settings(), "GRAPH_SYNC_ENABLED", False)
+    monkeypatch.setattr("src.services.indexing.get_cache", _NoopCache)
+    store = _FakeVectorStore([])
+    cache = OCRCache(tmp_path)
+    seed_ocr_cache(
+        cache,
+        document_id="layout-only",
+        pages=[
+            CachedPage(
+                page_index=0,
+                page=1,
+                status="success",
+                layout_details=[{"label": "image", "content": ""}],
+                extracted_text="",
+            )
+        ],
+    )
+    seed_ocr_cache(
+        cache,
+        document_id="unparsed",
+        pages=[
+            CachedPage(page_index=0, page=1, status="failed", layout_details=[], extracted_text="")
+        ],
+    )
+    seed_ocr_cache(cache, document_id="valid")
+    service = OCRReindexService(cache=cache, indexer=DocumentIndexingService(vector_store=store))
+
+    results = await service.reindex_many(["layout-only", "unparsed", "valid"])
+
+    assert [result.status for result in results] == [FAILED, FAILED, REINDEXED]
+    assert "No extracted text" in results[0].error
+    assert "no pages were parsed" in results[1].error
 
 
 async def test_reindex_without_replace_does_not_delete(

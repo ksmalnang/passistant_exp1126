@@ -4,7 +4,7 @@ Panduan ini menjelaskan tujuan, alur kerja, struktur kode, cara menjalankan, dan
 
 ## 1. Ringkasan
 
-PASsistant adalah chatbot layanan akademik berbasis **Python**, **LangGraph**, dan **RAG (Retrieval-Augmented Generation)** untuk menjawab pertanyaan terkait dokumen akademik dan data mahasiswa. Sistem dapat menerima dokumen PDF, mengekstrak teks melalui OCR, mengindeks isinya, mencari konteks yang relevan, lalu menyusun jawaban dengan bantuan model bahasa.
+PASsistant adalah chatbot layanan akademik berbasis **Python**, **LangGraph**, dan **RAG (Retrieval-Augmented Generation)** untuk menjawab pertanyaan terkait dokumen akademik. Sistem dapat menerima dokumen PDF, mengekstrak teks melalui OCR, mengindeks isinya, mencari konteks yang relevan, lalu menyusun jawaban dengan bantuan model bahasa.
 
 Selain chat, proyek menyediakan REST API, streaming SSE dan WebSocket, integrasi Telegram, alat evaluasi RAGAS, serta jalur GraphRAG opsional dengan Neo4j.
 
@@ -31,14 +31,12 @@ flowchart TD
     Guard --> Workflow[LangGraph workflow]
     Workflow --> Intent{Jenis permintaan}
     Intent -->|Pertanyaan dokumen| Retrieval[Retrieval]
-    Intent -->|Unggah dokumen| Ingestion[OCR dan indexing]
-    Intent -->|Data mahasiswa| Student[Student record lookup]
+    Upload[POST /upload] --> Ingestion[OCR dan indexing]
     Intent -->|Pertanyaan umum| Generate[Response generation]
     Ingestion --> Qdrant[(Qdrant)]
     Retrieval --> Qdrant
     Retrieval --> Redis[(Redis cache)]
     Retrieval --> Generate
-    Student --> Generate
     Generate --> OutputGuard[Output guard]
     OutputGuard --> Client
 ```
@@ -62,13 +60,11 @@ Komponen utamanya:
 5. Konteks yang relevan diteruskan ke model bahasa untuk menyusun jawaban.
 6. Output diperiksa sebelum dikirim kembali.
 
+Chat hanya menerima teks. Lampiran pengguna dan lookup student record tidak tersedia.
+
 ### Ingest dokumen
 
 Dokumen akademik diunggah melalui endpoint dokumen. PDF diproses halaman demi halaman dengan OCR, kemudian teks dipecah menjadi chunks, diberi metadata sumber/halaman, di-embedding, dan disimpan di Qdrant. Jika OCR cache aktif, hasil OCR disimpan agar dokumen dapat diindeks ulang tanpa menjalankan OCR kembali.
-
-### Data mahasiswa
-
-Workflow dapat mengarahkan permintaan yang berkaitan dengan data mahasiswa ke service/tool pencarian record. Perhatikan bahwa akses terhadap data ini perlu mengikuti kebijakan dan kontrol akses institusi; jangan memasukkan data pribadi ke fixture, log, atau dokumentasi.
 
 ## 5. Struktur repository
 

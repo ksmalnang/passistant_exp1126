@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import uuid
 from typing import Any, cast
 
 from redis import Redis
@@ -13,6 +14,8 @@ from src.config import get_settings
 
 logger = logging.getLogger(__name__)
 _cache_instance: RedisCache | None = None
+_SEARCH_REVISION_KEY = "search_revision"
+_unpublished_search_revision = ""
 
 
 class RedisCache:
@@ -41,13 +44,15 @@ class RedisCache:
         """Whether Redis is configured for this process."""
         return self.client is not None
 
-    def get_json(self, key: str) -> Any | None:
+    def get_json(self, key: str, *, raise_on_error: bool = False) -> Any | None:
         """Get a JSON value from cache."""
         if not self.client:
             return None
         try:
             cached = self.client.get(self._key(key))
         except RedisError as exc:
+            if raise_on_error:
+                raise
             logger.warning("Redis get failed for key %s: %s", key, exc)
             return None
 
@@ -63,10 +68,10 @@ class RedisCache:
         key: str,
         value: Any,
         ttl_seconds: int | None = None,
-    ) -> None:
+    ) -> bool:
         """Set a JSON value in cache."""
         if not self.client:
-            return
+            return False
         payload = json.dumps(value, ensure_ascii=True, sort_keys=True)
         expiry = self.default_ttl_seconds if ttl_seconds is None else ttl_seconds
         try:
@@ -76,6 +81,8 @@ class RedisCache:
                 self.client.setex(self._key(key), expiry, payload)
         except RedisError as exc:
             logger.warning("Redis set failed for key %s: %s", key, exc)
+            return False
+        return True
 
     def add_to_set(
         self,
@@ -133,6 +140,26 @@ class RedisCache:
     def _key(self, key: str) -> str:
         """Build the fully qualified Redis key."""
         return f"{self.key_prefix}:{key}"
+
+
+def search_cache_revision(cache: RedisCache) -> str | None:
+    """Identify the search cache namespace before starting a lookup."""
+    local = _unpublished_search_revision
+    try:
+        remote = cache.get_json(_SEARCH_REVISION_KEY, raise_on_error=True)
+    except (RedisError, json.JSONDecodeError):
+        logger.warning("Could not read the search cache revision. Bypassing cached results.")
+        return None
+    return f"{local}:{remote if isinstance(remote, str) else 'initial'}"
+
+
+def invalidate_search_cache(cache: RedisCache) -> None:
+    """Move readers to a new namespace even if an older lookup is still writing."""
+    global _unpublished_search_revision
+    revision = uuid.uuid4().hex
+    published = cache.set_json(_SEARCH_REVISION_KEY, revision, ttl_seconds=0)
+    _unpublished_search_revision = "" if published else revision
+    cache.delete_prefix("search:")
 
 
 def get_cache() -> RedisCache:

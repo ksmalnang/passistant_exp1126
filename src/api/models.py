@@ -1,23 +1,21 @@
 """Pydantic models for the API layer."""
 
 import uuid
-from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Literal
 
-from fastapi import UploadFile
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from src.utils.state import Citation
 
 
-@dataclass
-class ChatInput:
-    """Validated chat turn parsed from the multipart form."""
+class ChatInput(BaseModel):
+    """Text-only chat turn parsed from form data."""
 
-    message: str
-    thread_id: str | None
-    files: list[UploadFile]
+    message: str = Field(min_length=1)
+    thread_id: str | None = None
+
+    model_config = ConfigDict(extra="forbid")
 
 
 class ChatResponse(BaseModel):
@@ -32,7 +30,7 @@ class ChatResponse(BaseModel):
     intent: str | None = Field(default=None, description="Classified intent")
     documents_processed: int = Field(
         default=0,
-        description="Number of documents processed",
+        description="Retained for compatibility; text-only chat always returns zero",
     )
     citations: list[Citation] = Field(
         default_factory=list,

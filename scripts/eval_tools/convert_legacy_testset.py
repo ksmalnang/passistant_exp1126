@@ -3,11 +3,11 @@
 The legacy fixtures use id/question/contexts/answer/ground_truth. The current
 evaluator reads id/user_input/reference/reference_contexts/metadata. This script
 keeps every original question and ground truth verbatim; only field names and
-sample ids change. The originals under tests/fixtures/ are left untouched.
+sample ids change. The originals under tests/fixtures/legacy/ are left untouched.
 
 Outputs:
-  tests/fixtures/eval/d1_legacy30_v1.jsonl   from ragas_dataset_11051234.jsonl
-  tests/fixtures/eval/d2_legacy35_v1.jsonl   from ragas_dataset_15.jsonl
+  tests/fixtures/eval/d1_legacy30_v1.jsonl   from legacy/ragas_dataset_11051234.jsonl
+  tests/fixtures/eval/d2_legacy35_v1.jsonl   from legacy/ragas_dataset_15.jsonl
   tests/fixtures/eval/public_beta_v1.jsonl   union of both (65 samples)
 """
 
@@ -17,12 +17,13 @@ import json
 from pathlib import Path
 
 FIXTURES = Path("tests/fixtures")
+LEGACY_FIXTURES = FIXTURES / "legacy"
 OUTPUT = FIXTURES / "eval"
 DATASET_VERSION = "public_beta_v1"
 
 SOURCES = {
-    "d1": FIXTURES / "ragas_dataset_11051234.jsonl",
-    "d2": FIXTURES / "ragas_dataset_15.jsonl",
+    "d1": LEGACY_FIXTURES / "ragas_dataset_11051234.jsonl",
+    "d2": LEGACY_FIXTURES / "ragas_dataset_15.jsonl",
 }
 
 REASONING_TO_QUESTION_TYPE = {

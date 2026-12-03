@@ -31,3 +31,8 @@ def test_unit_010_output_guard_masks_pii_values(guard: OutputGuard) -> None:
         "Syarat kelulusan mencakup 144 SKS dengan nilai minimal C pada mata kuliah wajib."
     )
     assert guard.filter_response(academic_text) == academic_text
+
+
+def test_guard_masks_nik(guard: OutputGuard) -> None:
+    number = "9" * 16
+    assert guard.filter_response(f"NIK mahasiswa {number}.") == "NIK mahasiswa [NIK disamarkan]."

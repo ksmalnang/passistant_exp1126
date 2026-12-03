@@ -11,12 +11,9 @@ from src.services.contracts import (
     RetrievalStrategy,
     SessionManager,
     StateNode,
-    StudentRecordRepository,
-    StudentTextExtractor,
 )
 from src.services.document_processing import (
     DocumentIngestionService,
-    DocumentProcessingResult,
     DocumentProcessingService,
 )
 from src.services.indexing import DocumentIndexingService
@@ -26,12 +23,6 @@ from src.services.response_generation import (
     ResponseGenerationService,
 )
 from src.services.session_registry import InMemorySessionManager
-from src.services.student_records import (
-    StudentDataExtractionService,
-    StudentIdentifierParser,
-    StudentRecordFactory,
-    StudentRecordService,
-)
 from src.utils.state import OCRResult
 
 __all__ = [
@@ -39,7 +30,6 @@ __all__ = [
     "DocumentIndexer",
     "DocumentIndexingService",
     "DocumentIngestionService",
-    "DocumentProcessingResult",
     "DocumentProcessingService",
     "DocumentProcessor",
     "DocumentRetriever",
@@ -56,10 +46,4 @@ __all__ = [
     "ResponseGenerationService",
     "SessionManager",
     "StateNode",
-    "StudentDataExtractionService",
-    "StudentIdentifierParser",
-    "StudentRecordFactory",
-    "StudentRecordRepository",
-    "StudentRecordService",
-    "StudentTextExtractor",
 ]

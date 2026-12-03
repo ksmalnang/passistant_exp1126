@@ -15,8 +15,6 @@ class RouterNode:
     Intent classification and routing node.
 
     Analyzes user message to determine:
-    - upload_document: User wants to upload a document
-    - query_student: User is asking about a student record or transcript-style data
     - query_document: User is asking about academic services or document content
     - general_chat: General conversation
     """

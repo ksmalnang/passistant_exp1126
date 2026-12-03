@@ -27,11 +27,15 @@ class _FakeDeletionVectorStore:
 
     def delete_document_chunks(self, document_id: str) -> None:
         self.deleted.append(document_id)
+        self.document_ids.discard(document_id)
 
 
 class _RecordingCache:
     def __init__(self) -> None:
         self.prefixes: list[str] = []
+
+    def set_json(self, *args: Any, **kwargs: Any) -> bool:
+        return False
 
     def delete_prefix(self, prefix: str) -> None:
         self.prefixes.append(prefix)
@@ -106,11 +110,14 @@ async def test_delete_removes_chunks_cache_and_raw_file(
     assert "doc:doc-1:" in delete_backend.recording.prefixes
 
 
-async def test_delete_keep_files_preserves_cache_and_raw_file(
+@pytest.mark.parametrize("with_ocr_cache", [True, False])
+async def test_delete_keep_files_allows_later_full_delete(
     api_client: httpx.AsyncClient,
     delete_backend: DeleteBackend,
+    with_ocr_cache: bool,
 ) -> None:
-    seed_ocr_cache(delete_backend.cache, document_id="doc-1", filename="handbook.pdf")
+    if with_ocr_cache:
+        seed_ocr_cache(delete_backend.cache, document_id="doc-1", filename="handbook.pdf")
     raw_file = delete_backend.raw_dir / "doc-1.pdf"
     raw_file.write_bytes(b"%PDF raw")
     delete_backend.vector_store.document_ids = {"doc-1"}
@@ -123,9 +130,15 @@ async def test_delete_keep_files_preserves_cache_and_raw_file(
     assert response.status_code == 200
     assert delete_backend.vector_store.deleted == ["doc-1"]
     delete_backend.graph_indexer.delete_document.assert_called_once_with("doc-1")
-    assert delete_backend.cache.exists("doc-1") is True
+    assert delete_backend.cache.exists("doc-1") is with_ocr_cache
     assert raw_file.exists() is True
     assert "search:" in delete_backend.recording.prefixes
+
+    full_delete = await api_client.delete("/documents/by-filename/handbook.pdf")
+
+    assert full_delete.status_code == 200
+    assert not delete_backend.cache.exists("doc-1")
+    assert not raw_file.exists()
 
 
 async def test_graph_outage_does_not_interrupt_delete_cleanup(

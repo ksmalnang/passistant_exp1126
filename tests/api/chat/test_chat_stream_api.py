@@ -7,11 +7,19 @@ agent double decides what the run emits.
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
+from langchain_core.language_models.fake_chat_models import FakeListChatModel
 
+from src.agent import PASsistantAgent
+from src.graphs.workflow import WorkflowNodes, compile_app
 from src.services.contracts import AgentStreamUpdate
+from src.services.intent import IntentClassifier
+from src.services.response_generation import GroundedAnswerEditor, ResponseGenerationService
+from src.utils.nodes import ErrorHandlerNode, ResponseNode, RetrievalNode, RouterNode
 from tests.doubles import ChatBackend, RecordingChatAgent
 from tests.factories import make_agent_state, make_chat_payload
 from tests.helpers import parse_sse_frames
@@ -142,3 +150,152 @@ async def test_api_10_streamed_tokens_are_masked_before_reaching_the_client(
     assert streamed_text == MASKED_STREAM_ANSWER
     assert frames[-1]["event"] == "run.completed"
     assert frames[-1]["data"]["response"] == MASKED_STREAM_ANSWER
+
+
+async def test_stream_status_excludes_internal_workflow_payload(
+    api_client, chat_backend, valid_academic_message
+) -> None:
+    agent = RecordingChatAgent()
+    agent.stream_script = [
+        AgentStreamUpdate(
+            kind="status",
+            node="retrieve",
+            payload={
+                "retrieved_chunks": [{"text": "fixture source excerpt"}],
+                "resolved_query": "fixture rewritten question",
+                "graph_trace": {"entities": ["fixture internal entity"]},
+            },
+        ),
+        AgentStreamUpdate(kind="final", state=make_agent_state()),
+    ]
+    chat_backend.agent_factory = lambda _: agent
+
+    response = await api_client.post("/chat/stream", data={"message": valid_academic_message})
+
+    frames = parse_sse_frames(response.text)
+    assert next(frame["data"]["meta"] for frame in frames if frame["event"] == "run.status") == {
+        "chunk_count": 1
+    }
+    assert "fixture source excerpt" not in response.text
+    assert "fixture rewritten question" not in response.text
+    assert "fixture internal entity" not in response.text
+
+
+@pytest.mark.parametrize("path", ["/chat/stream", "/chat"])
+async def test_chat_publishes_only_the_edited_answer_and_safe_citation(
+    api_client, chat_backend, valid_academic_message, path
+) -> None:
+    async def route(state):
+        return {"current_intent": "query_document"}
+
+    async def retrieve(state):
+        return {
+            "retrieved_chunks": [
+                {
+                    "chunk_id": "doc:chunk:0",
+                    "document_id": "doc",
+                    "filename": "rules.pdf",
+                    "score": 0.9,
+                    "text": "Syaratnya 144 SKS. Kontak: reader@example.invalid.",
+                }
+            ]
+        }
+
+    service = ResponseGenerationService(
+        llm_provider=lambda: FakeListChatModel(responses=["Syaratnya 120 SKS [1]."]),
+        grounding_editor=GroundedAnswerEditor(
+            llm_provider=lambda: FakeListChatModel(responses=["Syaratnya 144 SKS [1]."])
+        ),
+    )
+    nodes = WorkflowNodes(
+        SimpleNamespace(run=route),
+        SimpleNamespace(run=retrieve),
+        ResponseNode(service=service),
+        ErrorHandlerNode(),
+    )
+    chat_backend.agent_factory = lambda thread_id: PASsistantAgent(
+        thread_id, app_factory=lambda checkpointer: compile_app(checkpointer, nodes)
+    )
+
+    response = await api_client.post(path, data={"message": valid_academic_message})
+
+    assert response.status_code == 200
+    answer = "Syaratnya 144 SKS [1]."
+    if path == "/chat/stream":
+        frames = parse_sse_frames(response.text)
+        deltas = "".join(
+            frame["data"]["text"] for frame in frames if frame["event"] == "message.delta"
+        )
+        assert deltas == answer
+        result = frames[-1]["data"]
+    else:
+        result = response.json()
+    assert result["response"] == answer
+    assert "reader@example.invalid" not in response.text
+    assert "[email disamarkan]" in result["citations"][0]["snippet"]
+
+
+async def test_stale_cursor_does_not_replay_a_different_run(
+    api_client, scripted_backend, valid_academic_message
+) -> None:
+    request = make_chat_payload(valid_academic_message, thread_id="resume-thread")
+    first = parse_sse_frames((await api_client.post("/chat/stream", data=request)).text)
+    second = parse_sse_frames((await api_client.post("/chat/stream", data=request)).text)
+
+    response = await api_client.post(
+        "/chat/stream", data=request, headers={"Last-Event-ID": first[0]["id"]}
+    )
+
+    assert first[0]["payload"]["run_id"] != second[0]["payload"]["run_id"]
+    frames = parse_sse_frames(response.text)
+    assert [frame["event"] for frame in frames] == ["run.failed"]
+    assert frames[0]["data"]["code"] == "RESUME_UNAVAILABLE"
+    assert len(scripted_backend.last_agent.stream_calls) == 2
+
+
+@pytest.mark.parametrize("cursor", ["", "1", "expired-run:1"])
+async def test_invalid_cursor_does_not_start_chat(
+    api_client, chat_backend, valid_academic_message, cursor
+) -> None:
+    response = await api_client.post(
+        "/chat/stream",
+        data=make_chat_payload(valid_academic_message, thread_id="unknown-thread"),
+        headers={"Last-Event-ID": cursor},
+    )
+
+    frames = parse_sse_frames(response.text)
+    assert [frame["event"] for frame in frames] == ["run.failed"]
+    assert frames[0]["data"]["code"] == "RESUME_UNAVAILABLE"
+    assert not chat_backend.agents
+
+
+@pytest.mark.parametrize("path", ["/chat/stream", "/chat"])
+async def test_retrieval_failure_returns_a_safe_error(
+    api_client, chat_backend, valid_academic_message, path
+) -> None:
+    backend = Mock(search_many=AsyncMock(side_effect=OSError("private Qdrant connection detail")))
+    response_node = Mock()
+    response_node.run.return_value = {"draft_response": "Unexpected model answer"}
+    nodes = WorkflowNodes(
+        router=RouterNode(classifier=IntentClassifier(llm_provider=lambda: None)),
+        retrieval=RetrievalNode(retriever=backend, llm_provider=lambda: None),
+        response=response_node,
+        error_handler=ErrorHandlerNode(),
+    )
+    chat_backend.agent_factory = lambda thread: PASsistantAgent(
+        session_id=thread,
+        app_factory=lambda checkpointer: compile_app(checkpointer=checkpointer, nodes=nodes),
+    )
+
+    response = await api_client.post(path, data={"message": valid_academic_message})
+
+    assert "private Qdrant connection detail" not in response.text
+    if path == "/chat/stream":
+        frames = parse_sse_frames(response.text)
+        assert frames[-1]["event"] == "run.failed"
+        assert "document database" in frames[-1]["data"]["message"]
+        assert all(frame["event"] != "message.delta" for frame in frames)
+    else:
+        assert response.status_code == 500
+        assert "document database" in response.json()["detail"]
+    response_node.run.assert_not_called()

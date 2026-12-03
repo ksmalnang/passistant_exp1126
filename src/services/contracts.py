@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import AsyncIterator, Callable, Collection, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Literal, Protocol, runtime_checkable
 
-from src.utils.state import AgentState, DocumentType, DocumentUpload, OCRResult, StudentRecord
+from src.utils.state import AgentState, DocumentType, DocumentUpload, OCRResult
 
 
 @runtime_checkable
@@ -77,12 +77,28 @@ class DocumentRetriever(Protocol):
         document_type: DocumentType | None = None,
         top_k: int = 5,
         score_threshold: float = 0.2,
+        *,
+        rerank: bool = True,
     ) -> list[list[dict[str, Any]]]:
         """Run one retrieval per query variant, sharing a single embedding batch."""
         ...
 
+    async def rank_candidates(
+        self, query: str, results: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """Rank the merged candidate pool against one canonical query."""
+        ...
+
+    async def fetch_chunks(self, chunk_ids: list[str]) -> list[dict[str, Any]]:
+        """Hydrate current chunk text and source metadata from Qdrant by stable ID."""
+        ...
+
     async def expand_neighbors(self, results: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Append deduplicated ±1 document chunks after final seed selection."""
+        ...
+
+    async def retain_current_chunks(self, chunks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Keep evidence whose source text and pages remain in the current index."""
         ...
 
 
@@ -97,32 +113,6 @@ class DocumentIndexer(Protocol):
         replace_existing: bool = False,
     ) -> Any:
         """Split, embed, and upsert document chunks."""
-        ...
-
-
-@runtime_checkable
-class StudentRecordRepository(Protocol):
-    """Persistence and lookup operations for student records."""
-
-    def create_record(self, record: StudentRecord) -> StudentRecord:
-        """Create and return a student record."""
-        ...
-
-    def get_record(self, student_id: str) -> StudentRecord | None:
-        """Lookup a record by student id."""
-        ...
-
-    def find_by_email(self, email: str) -> StudentRecord | None:
-        """Lookup a record by email."""
-        ...
-
-
-@runtime_checkable
-class StudentTextExtractor(Protocol):
-    """Fallback text extraction for student record creation."""
-
-    def extract_from_text(self, text: str) -> dict[str, Any]:
-        """Extract structured student data from raw text."""
         ...
 
 
@@ -165,15 +155,9 @@ class ChatAgent(Protocol):
         """Stable thread identifier exposed to API consumers."""
         ...
 
-    @property
-    def doc_processor(self) -> DocumentProcessor:
-        """Document processor used for uploads."""
-        ...
-
     async def chat(
         self,
         message: str,
-        files: list[tuple[str, bytes]] | None = None,
     ) -> str:
         """Return a chat response."""
         ...
@@ -181,7 +165,6 @@ class ChatAgent(Protocol):
     async def chat_with_state(
         self,
         message: str,
-        files: list[tuple[str, bytes]] | None = None,
     ) -> AgentState:
         """Return the final workflow state for a chat turn."""
         ...
@@ -189,7 +172,6 @@ class ChatAgent(Protocol):
     def stream_chat(
         self,
         message: str,
-        files: list[tuple[str, bytes]] | None = None,
     ) -> AsyncIterator[AgentStreamUpdate]:
         """Yield structured streaming chat updates."""
         ...
@@ -199,12 +181,18 @@ class ChatAgent(Protocol):
 class SessionManager(Protocol):
     """Resolve stateful chat agents for API requests."""
 
-    def get_or_create(self, thread_id: str | None = None) -> tuple[ChatAgent, str]:
+    def get_or_create(
+        self, thread_id: str | None = None, *, protected: Collection[str] = ()
+    ) -> tuple[ChatAgent, str]:
         """Return an existing agent or create a new one."""
         ...
 
     def contains(self, thread_id: str) -> bool:
         """Whether a session is currently registered."""
+        ...
+
+    def prune(self, protected: Collection[str] = ()) -> None:
+        """Evict idle sessions over capacity."""
         ...
 
 

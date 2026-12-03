@@ -4,6 +4,10 @@ Panduan membuat testset, menjalankan evaluasi RAGAS, dan membandingkan strategi 
 pada pipeline PASsistant. OpenRouter dipakai sebagai penyedia LLM untuk pembuatan testset
 maupun penilaian (judge).
 
+Untuk mengisi tabel evaluasi skripsi, gunakan [paket Bab V](../experiments/b5/README.md).
+Paket ini menyediakan contoh testset tulisan tangan, pemeriksaan offline, dan prosedur
+capture serta penilaian manual.
+
 ---
 
 ## Daftar Isi
@@ -454,7 +458,7 @@ dikecualikan dan dicantumkan dalam laporan, tanpa mengurangi denominator parsial
 
 Persiapan lokal: `uv run --no-sync python -m scripts.compare_chunking_recall`.
 Tambahkan `--run` untuk memanggil API embedding/reranker dan menghasilkan
-`experiments/chunking_recall_comparison.md`. Lihat laporan tersebut untuk metode,
+`experiments/archive/2026-11_chunking/chunking_recall_comparison.md`. Lihat laporan tersebut untuk metode,
 fingerprint corpus/dataset, hasil per query, volume token, dan batas generalisasi.
 Run ini tidak memanggil judge RAGAS atau mengubah indeks aktif. Checkpoint lokal
 berada di `.tmp_probe/chunking_comparison/`; panggilan API tetap dapat berbayar.

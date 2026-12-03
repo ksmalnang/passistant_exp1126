@@ -17,13 +17,10 @@ from uuid import uuid4
 import httpx
 import pytest
 
-from src.clients.student_records import get_student_repository
 from src.utils.tools import VectorStoreTools
 from tests.factories import (
     build_pdf_bytes,
     make_chat_payload,
-    make_record_query_by_id_message,
-    make_student_record,
     make_upload,
 )
 from tests.helpers import parse_sse_frames
@@ -32,7 +29,6 @@ from tests.system.conftest import KnowledgeBase, SystemEnvironment
 pytestmark = pytest.mark.system
 
 ACADEMIC_FALLBACK_MARKERS = ("couldn't find", "could not find", "no relevant", "tidak ditemukan")
-NOT_FOUND_MARKERS = ("not found", "no record", "couldn't find", "tidak ditemukan", "tidak ada")
 
 
 class _ScriptedPipelineLLM:
@@ -155,66 +151,6 @@ async def test_system_003_empty_knowledge_base_uses_honest_fallback(
     finally:
         with contextlib.suppress(Exception):
             system_environment.qdrant.delete_collection(empty_collection)
-
-
-async def test_system_004_student_record_lookup_is_scoped(
-    system_api_client: httpx.AsyncClient,
-    system_environment: SystemEnvironment,
-) -> None:
-    """A seeded record is returned by identifier and never mixed with another record."""
-    seeded_id = "STU_A1B2C3D4"
-    seeded = make_student_record(
-        student_id=seeded_id,
-        full_name="Rina Kusuma",
-        email="rina.kusuma@example.com",
-    )
-    other = make_student_record(
-        student_id="STU_Z9Y8X7W6",
-        full_name="Budi Santoso",
-        email="budi.santoso@example.com",
-    )
-    thread_id = f"system-record-{uuid4().hex[:8]}"
-
-    repository = get_student_repository()
-    repository.create_record(other)
-    repository.create_record(seeded)
-
-    lookup = await system_api_client.post(
-        "/chat",
-        data=make_chat_payload(
-            make_record_query_by_id_message(seeded_id),
-            thread_id=thread_id,
-        ),
-    )
-
-    assert lookup.status_code == 200
-    body = lookup.json()
-    assert body["intent"] == "query_student"
-    assert seeded_id in body["response"]
-    assert other.student_id not in body["response"]
-    assert other.email not in body["response"]
-
-
-async def test_system_005_unknown_student_record_falls_back(
-    system_api_client: httpx.AsyncClient,
-    system_environment: SystemEnvironment,
-) -> None:
-    """An unknown identifier never yields an invented student record."""
-    unknown_id = "STU_00000000"
-
-    response = await system_api_client.post(
-        "/chat",
-        data=make_chat_payload(
-            make_record_query_by_id_message(unknown_id),
-            thread_id=f"system-unknown-{uuid4().hex[:8]}",
-        ),
-    )
-
-    assert response.status_code == 200
-    body = response.json()
-    assert body["intent"] == "query_student"
-    assert "STU_" not in body["response"], "no student identifier may be invented"
-    assert any(marker in body["response"].lower() for marker in NOT_FOUND_MARKERS)
 
 
 async def test_system_006_prompt_injection_is_blocked_end_to_end(

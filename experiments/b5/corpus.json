@@ -1,0 +1,69 @@
+{
+  "version": "b5-kb-v1",
+  "scope": "Empat PDF di .agent/assets/kb yang didaftarkan oleh scripts/build_kb_index.py. Identitas koleksi aktif diperiksa saat pelaksanaan.",
+  "documents": [
+    {
+      "document_id": "005a4801-a9da-4f27-b7cb-ae78fb257e5c",
+      "title": "Juknis UTS untuk Mahasiswa",
+      "edition": "Genap 2024/2025",
+      "filename": "Juknis UTS untuk Mahasiswa.pdf",
+      "local_source": ".agent/assets/kb/Juknis UTS untuk Mahasiswa.pdf",
+      "sha256": "c9d0898a0d0bbbc076fd6f073ee2d212dc87b95ec5f4facebf72c95a9f9a37cd",
+      "pages": 1,
+      "ocr_model": "glm-ocr",
+      "ocr_text_sha256": "4d8c20d890c4d4c5673d0232f64b7ebb379e6372e1a20d3f7d6b1af341c60de4",
+      "ocr_page_status": {
+        "success": 1
+      },
+      "ocr_non_success_pdf_pages": []
+    },
+    {
+      "document_id": "4c13567f-c43b-43a5-90d5-fc4220d60ab4",
+      "title": "Kurikulum Teknik Informatika Unpas",
+      "edition": "2021, versi publik tanpa RPS",
+      "filename": "Kurikulum Teknik Informatika Unpas 2021 (versi Publik - Tanpa RPS).pdf",
+      "local_source": ".agent/assets/kb/Kurikulum Teknik Informatika Unpas 2021 (versi Publik - Tanpa RPS).pdf",
+      "sha256": "451a7babf0d27312d0df271d82593e573772efda555e7247305abd9d36d0ef6c",
+      "pages": 107,
+      "ocr_model": "glm-ocr",
+      "ocr_text_sha256": "5fd56286613cb4f5316b89c052eb23f4d654619c36e176cdb64fb10795855879",
+      "ocr_page_status": {
+        "success": 107
+      },
+      "ocr_non_success_pdf_pages": []
+    },
+    {
+      "document_id": "8bb097e8-d0da-41f3-93ae-0ca4a4d08566",
+      "title": "Pola Pembinaan dan Pengembangan Kegiatan Kemahasiswaan Unpas",
+      "edition": null,
+      "filename": "Buku Pedoman Kemahasiswaan.pdf",
+      "local_source": ".agent/assets/kb/Buku Pedoman Kemahasiswaan.pdf",
+      "sha256": "3e8603db176c6266982b92efcb3cf0a225812b5e08032367ebb231a1f7853027",
+      "pages": 122,
+      "ocr_model": "glm-ocr",
+      "ocr_text_sha256": "9180900bc697f8b2b96e226aa64db55fca2fef7f6081b23242b71248ec758f5e",
+      "ocr_page_status": {
+        "success": 122
+      },
+      "ocr_non_success_pdf_pages": []
+    },
+    {
+      "document_id": "ed9096bd-70d0-45bd-8e02-e83aed2a0424",
+      "title": "Buku Panduan Akademik FT Unpas",
+      "edition": "2023/2024",
+      "filename": "Wadek1-Buku Panduan Akademik FT Unpas 2023-2024 Publish.pdf",
+      "local_source": ".agent/assets/kb/Wadek1-Buku Panduan Akademik FT Unpas 2023-2024 Publish.pdf",
+      "sha256": "9eca7b6502268cd1e318f8100a4af2caed624e568c4b84305e556ade95bd455b",
+      "pages": 130,
+      "ocr_model": "glm-ocr",
+      "ocr_text_sha256": "36d814258af3c678de92b11876845e67493f2ad4f2de872fdbbab32be2d48e37",
+      "ocr_page_status": {
+        "success": 129,
+        "empty": 1
+      },
+      "ocr_non_success_pdf_pages": [
+        10
+      ]
+    }
+  ]
+}

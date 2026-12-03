@@ -13,12 +13,14 @@ uv run uvicorn src.api:app --reload --port 8000
 
 ## Conventions and access
 
-- Chat endpoints accept `multipart/form-data`, including when no files are
-  attached. Send `message`, and optionally `thread_id` and one or more `files`.
+- Chat endpoints accept form data (`application/x-www-form-urlencoded` or
+  `multipart/form-data`) with `message` and optional `thread_id`. File attachments
+  and other extra fields are rejected with `422`.
 - Other request and response bodies are JSON unless stated otherwise.
-- A `thread_id` may be omitted to create a chat session; reuse the returned ID
-  to continue that conversation. Sessions and streaming replay state are held
-  in memory.
+- A `thread_id` may be omitted to create a chat session. Reuse the returned ID
+  to continue that conversation. Sessions, checkpoints, and replay state are
+  process-local. When the registry exceeds `SESSION_MAX_ACTIVE`, it evicts
+  the least recently used idle sessions and their checkpoints and replay state.
 - Reindex endpoints require the `X-Admin-Key` header to match
   `ADMIN_API_KEY`. They return `403` when the key is missing, invalid, or not
   configured.
@@ -40,7 +42,7 @@ uv run uvicorn src.api:app --reload --port 8000
 | Method | Path | Description | Access |
 | --- | --- | --- | --- |
 | `GET` | `/health` | API and dependency health | Public |
-| `POST` | `/chat` | Chat request; optional files are used for this turn only | Rate-limited |
+| `POST` | `/chat` | Text-only chat request | Rate-limited |
 | `POST` | `/chat/stream` | Chat response as Server-Sent Events (SSE) | Rate-limited |
 | `POST` | `/chat/{thread_id}/cancel` | Stop the current HTTP/SSE/WebSocket chat run | Public |
 | `POST` | `/upload` | OCR and ingest PDF/image files into the shared index | Public |
@@ -58,9 +60,9 @@ uv run uvicorn src.api:app --reload --port 8000
 
 ### `POST /chat`
 
-Send a message and receive the complete answer. Files attached to this request
-are temporary context for this turn; they are **not** added to the shared
-retrieval index. Use `POST /upload` to ingest documents into that index.
+Send a text message and receive the complete answer. Chat attachments and
+personal student record lookup are unavailable. Use `POST /upload` to manage
+documents in the shared retrieval index.
 
 Form fields:
 
@@ -68,7 +70,6 @@ Form fields:
 | --- | --- | --- | --- |
 | `message` | string | Yes | User's message |
 | `thread_id` | string | No | Existing conversation ID; omit to start a session |
-| `files` | file, repeatable | No | Context files for this turn |
 
 Example:
 
@@ -76,14 +77,6 @@ Example:
 curl -X POST http://localhost:8000/chat \
   -F 'message=What are the requirements for graduation?' \
   -F 'thread_id=my-thread-id'
-```
-
-To send files with the same endpoint:
-
-```bash
-curl -X POST http://localhost:8000/chat \
-  -F 'message=Summarize this document' \
-  -F 'files=@handbook.pdf'
 ```
 
 A successful response is a `ChatResponse`:
@@ -99,20 +92,24 @@ A successful response is a `ChatResponse`:
 }
 ```
 
+`documents_processed` is retained for response compatibility and is always `0`.
+
 `citations` contains source details when documents support the answer. Citation
 items may include `id`, `document_id`, `filename`, `title`, `section`, `page`,
 `source_locations`, `score`, `chunk_id`, `snippet`, `formatted`, and `is_cited`.
 `formatted` is the ready-to-display IEEE-style reference string for that citation.
+Citation previews mask recognized personal identifiers before truncation.
 
 Common responses include `400` when the input guard rejects a message, `422`
-for invalid form data, and `429` when the rate limit is exceeded. A request
+for invalid form data, `429` when the rate limit is exceeded, and `500` with
+a client-safe message when chat processing fails. A request
 stopped through the cancellation endpoint returns `409` with a cancellation
 detail. Supply your own `thread_id` when starting a non-streaming request if
 you need to stop it before its response arrives.
 
 ### `POST /chat/stream`
 
-Uses the same multipart fields as `/chat`, but returns `text/event-stream`.
+Uses the same text form fields as `/chat`, but returns `text/event-stream`.
 Each SSE frame has an `id`, an `event` name, and a JSON `data` field. The JSON
 payload is a `ChatStreamEvent`:
 
@@ -140,7 +137,11 @@ Event names and their `data` fields:
 | `message.delta` | `text`, `index` |
 | `run.completed` | `response`, `intent`, `documents_processed`, `citations` |
 | `run.failed` | `code`, `message`, `retryable` |
-| `run.cancelled` | `message`, `response` (safe partial text already emitted) |
+| `run.cancelled` | `message`, `response` (empty string) |
+
+The `meta` object in `run.status` may contain a numeric `chunk_count` after retrieval.
+SSE and WebSocket send progress during processing. A successful run sends its
+finalized and filtered text in one `message.delta` event just before `run.completed`.
 
 Example request:
 
@@ -152,8 +153,9 @@ curl -N -X POST http://localhost:8000/chat/stream \
 
 To resume an in-memory run, send the last received event ID using either the
 `Last-Event-ID` header or the `last_event_id` query parameter. Event IDs have
-the form `<run_id>:<sequence>`. Replay state is process-local and is lost when
-the API process restarts.
+the form `<run_id>:<sequence>` and must match an event in the retained run
+for the requested thread. An unavailable cursor returns a `run.failed` event
+with code `RESUME_UNAVAILABLE`. To start a new run, omit the cursor.
 
 ### `POST /chat/{thread_id}/cancel` — Stop
 
@@ -172,9 +174,8 @@ curl -X POST "http://localhost:8000/chat/my-thread-id/cancel?run_id=run-uuid"
 ```
 
 The response waits for workflow cancellation and cleanup. All SSE/WebSocket
-subscribers receive one terminal `run.cancelled` event; no `run.completed`
-event follows for that run. `data.response` contains only partial text already
-published through the output guard. The original non-streaming `/chat` request
+subscribers receive one terminal `run.cancelled` event with an empty
+`data.response`. The original non-streaming `/chat` request
 returns `409`. The thread remains usable: send the next message without a
 resume cursor to start a new run. A cancelled run can still be replayed with
 its last event ID until another run replaces it.
@@ -197,9 +198,10 @@ original run (use one worker or sticky routing).
 
 Upload one or more files as repeated `files` form fields. Supported formats are
 PDF, PNG, JPEG, GIF, and WEBP. The per-file limit is 50 MiB for PDFs and 10 MiB
-for images. The endpoint returns `201 Created` with one result per file; a
-processing failure is reported in that file's result and does not stop the
-other uploads.
+for images. The endpoint returns `201 Created` with one result per file and
+continues processing the remaining files after a failure. A file that produces
+zero indexable chunks has `success: false` and `status: "failed"`. Its OCR cache,
+when available, can be used for reindexing.
 
 ```bash
 curl -X POST http://localhost:8000/upload \
@@ -232,6 +234,9 @@ Return a list of indexed documents:
 Delete indexed content matching the filename. URL-encode special characters
 in the filename. By default, deletion also removes the OCR cache and original
 file. Set `keep_files=true` to remove only the vectors and search cache.
+You can later delete the retained files by sending a full delete for the same
+filename. Raw file storage retains a filename record for this purpose when
+vectors are removed.
 
 ```bash
 curl -X DELETE \
@@ -315,7 +320,8 @@ attachments). Rate-limit or input-guard rejections are returned as a
 
 Client disconnects stop socket delivery without sending further events or another
 close frame. The chat run remains available for replay; reconnect with
-`last_event_id` to resume the buffered stream. To stop generation explicitly,
+`last_event_id` to resume the buffered stream. The same cursor checks apply
+to WebSocket and SSE. To stop generation explicitly,
 call `POST /chat/{thread_id}/cancel?run_id=...` while keeping the socket open;
 the socket receives `run.cancelled` and can then accept the next chat message.
 

@@ -1,13 +1,11 @@
 """Utility exports."""
 
-from src.utils.state import AgentState, DocumentUpload, StudentRecord
-from src.utils.tools import DocumentTools, RuleBasedStudentExtractor, VectorStoreTools
+from src.utils.state import AgentState, DocumentUpload
+from src.utils.tools import DocumentTools, VectorStoreTools
 
 __all__ = [
     "AgentState",
     "DocumentUpload",
-    "StudentRecord",
     "DocumentTools",
-    "RuleBasedStudentExtractor",
     "VectorStoreTools",
 ]

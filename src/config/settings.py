@@ -191,6 +191,16 @@ class Settings(BaseSettings):
         le=3,
         description="Maximum query variants searched per retrieval turn",
     )
+    RETRIEVAL_CANDIDATE_MULTIPLIER: int = Field(
+        default=2,
+        ge=1,
+        description="Maximum merged Qdrant candidates per final seed in joint reranker mode",
+    )
+    RETRIEVAL_CONTEXT_TOKEN_BUDGET: int = Field(
+        default=8192,
+        ge=1,
+        description="Maximum chunk-text tokens for reranker seeds and their document neighbors",
+    )
     GROUNDING_EDITOR_ENABLED: bool = Field(
         default=False,
         description=(
@@ -296,6 +306,11 @@ class Settings(BaseSettings):
     GRAPH_RAG_MAX_HOPS: int = Field(default=1, ge=1, le=2)
     GRAPH_RAG_MAX_ENTITIES: int = Field(default=25, ge=1)
     GRAPH_RAG_MAX_EXTRA_CHUNKS: int = Field(default=4, ge=0)
+    GRAPH_RAG_SEED_CHUNKS: int = Field(
+        default=3,
+        ge=1,
+        description="Top first-stage Qdrant candidates used to seed graph traversal",
+    )
     GRAPH_RAG_MAX_ENTITY_FREQUENCY: int = Field(
         default=40,
         description="Skip entities mentioned by more chunks than this during expansion",
@@ -356,8 +371,6 @@ class Settings(BaseSettings):
     TELEGRAM_WEBHOOK_URL: Optional[str] = Field(default=None)
     TELEGRAM_WEBHOOK_SECRET_TOKEN: Optional[str] = Field(default=None)
     TELEGRAM_ENABLED: bool = Field(default=False)
-    TELEGRAM_MAX_FILE_BYTES: int = Field(default=20_000_000)
-    TELEGRAM_ALLOWED_FILE_MIME_TYPES: list[str] | None = Field(default=None)
 
     @model_validator(mode="after")
     def validate_chunk_overlap(self) -> Self:

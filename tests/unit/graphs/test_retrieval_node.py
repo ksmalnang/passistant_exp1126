@@ -6,7 +6,7 @@ from typing import Any
 from langchain_core.messages import AIMessage, HumanMessage
 
 from src.utils.nodes.retrieval import RetrievalNode
-from src.utils.state import AgentState, DocumentType
+from src.utils.state import AgentState
 
 
 class _RewriteLLM:
@@ -65,6 +65,9 @@ class _RankedRetriever:
 
     def __init__(self, count: int) -> None:
         self.count = count
+
+    async def retain_current_chunks(self, chunks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return chunks
 
     async def search_many(
         self,
@@ -248,7 +251,6 @@ async def test_unit_retrieval_keeps_previous_all_scope_for_follow_up() -> None:
     """A follow-up stays in the broad document scope used by the previous turn."""
     node, retriever, _ = _node("cuti")
     state = _document_state("kalau semester lima?")
-    state.current_intent = "query_student"
     state.retrieval_scope = "all"
 
     await node.run(state)
@@ -256,8 +258,8 @@ async def test_unit_retrieval_keeps_previous_all_scope_for_follow_up() -> None:
     assert retriever.document_types == [None]
 
 
-async def test_unit_retrieval_keeps_previous_transcript_scope_for_follow_up() -> None:
-    """A follow-up stays in the transcript scope even when the intent flips."""
+async def test_unit_retrieval_ignores_legacy_transcript_scope_for_follow_up() -> None:
+    """A legacy personal-record scope cannot restrict academic document retrieval."""
     node, retriever, _ = _node("cuti")
     state = _document_state("kalau semester lalu?")
     state.current_intent = "query_document"
@@ -265,14 +267,13 @@ async def test_unit_retrieval_keeps_previous_transcript_scope_for_follow_up() ->
 
     await node.run(state)
 
-    assert retriever.document_types == [DocumentType.TRANSCRIPT]
+    assert retriever.document_types == [None]
 
 
 async def test_unit_retrieval_does_not_match_nim_inside_minimal() -> None:
     """A policy word containing 'nim' is not treated as a personal record term."""
     node, retriever, _ = _node("cuti")
     state = _document_state("kalau minimal SKS?")
-    state.current_intent = "query_student"
     state.retrieval_scope = "all"
 
     await node.run(state)
@@ -284,7 +285,6 @@ async def test_unit_retrieval_widens_transcript_scope_for_policy_follow_up() -> 
     """An explicit policy follow-up leaves a transcript-only scope."""
     node, retriever, _ = _node("cuti")
     state = _document_state("kalau batas SKS?")
-    state.current_intent = "query_student"
     state.retrieval_scope = "transcript"
 
     await node.run(state)
@@ -296,7 +296,6 @@ async def test_unit_retrieval_widens_scope_for_new_policy_topic() -> None:
     """A short new policy topic does not inherit a transcript-only scope."""
     node, retriever, _ = _node("cuti")
     state = _document_state("kalau soal cuti?")
-    state.current_intent = "query_student"
     state.retrieval_scope = "transcript"
 
     await node.run(state)
@@ -304,16 +303,15 @@ async def test_unit_retrieval_widens_scope_for_new_policy_topic() -> None:
     assert retriever.document_types == [None]
 
 
-async def test_unit_retrieval_lets_personal_follow_up_override_scope() -> None:
-    """An explicit personal-record follow-up does not inherit a broad scope."""
+async def test_unit_retrieval_does_not_filter_personal_follow_up_to_transcripts() -> None:
+    """Personal wording does not activate a transcript-only lookup."""
     node, retriever, _ = _node("cuti")
     state = _document_state("kalau nilai saya?")
-    state.current_intent = "query_student"
     state.retrieval_scope = "all"
 
     await node.run(state)
 
-    assert retriever.document_types == [DocumentType.TRANSCRIPT]
+    assert retriever.document_types == [None]
 
 
 async def test_unit_retrieval_pins_previous_evidence_for_follow_up() -> None:
@@ -356,6 +354,45 @@ async def test_unit_retrieval_does_not_pin_evidence_for_new_topic() -> None:
     update = await node.run(state)
 
     assert all("carried_forward" not in chunk for chunk in update["retrieved_chunks"])
+
+
+async def test_unit_follow_up_evidence_competes_in_joint_ranking(monkeypatch) -> None:
+    from src.config import get_settings
+
+    monkeypatch.setattr(get_settings(), "GRAPH_RAG_ENABLED", False)
+
+    class Retriever(_RankedRetriever):
+        retrieval_strategy = "reranker"
+
+        async def search_many(self, queries, **kwargs):
+            assert kwargs["rerank"] is False
+            return await super().search_many(queries)
+
+        async def rank_candidates(self, query, results):
+            assert {c["chunk_id"] for c in results} == {"old-graph", "chunk-0"}
+            assert query == "syarat cuti akademik"
+            ranked = []
+            for chunk in sorted(results, key=lambda c: c["chunk_id"] == "old-graph"):
+                score = 0.01 if chunk["chunk_id"] == "old-graph" else 0.9
+                ranked.append(
+                    {**chunk, "score": score, "reranker_score": score, "final_score": score}
+                )
+            return ranked
+
+        async def expand_neighbors(self, results):
+            return results
+
+    node = RetrievalNode(
+        retriever=Retriever(count=1), llm_provider=lambda: _RewriteLLM("syarat cuti akademik")
+    )
+    node.top_k = 1
+    state = _document_state("kalau yang tadi gimana?")
+    state.conversation_evidence = [
+        {"chunk_id": "old-graph", "text": "old", "score": 0.99, "origin": "graph"}
+    ]
+    update = await node.run(state)
+    assert "error" not in update
+    assert [c["chunk_id"] for c in update["retrieved_chunks"]] == ["chunk-0"]
 
 
 async def test_unit_retrieval_does_not_pin_evidence_for_explicit_topic_change() -> None:
@@ -472,7 +509,7 @@ async def test_unit_retrieval_jev_verdict_controls_scope() -> None:
 
     await node.run(state)
 
-    assert retriever.document_types == [DocumentType.TRANSCRIPT]
+    assert retriever.document_types == [None]
 
 
 async def test_unit_retrieval_sends_history_to_follow_up_classifier() -> None:

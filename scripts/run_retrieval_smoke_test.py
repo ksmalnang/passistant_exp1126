@@ -52,7 +52,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--dataset",
-        default="tests/fixtures/ragas_dataset.jsonl",
+        default="tests/fixtures/legacy/ragas_dataset.jsonl",
         help="Path to the evaluation dataset JSONL file.",
     )
     parser.add_argument(

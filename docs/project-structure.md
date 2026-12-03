@@ -75,7 +75,7 @@ uv run ragas-eval    # Evaluation toolkit (evaluate / build-dataset / compare / 
 
 The API layer exposes the application to external clients through FastAPI.
 
-- `routes/chat.py` — Chat, file-upload chat, and streaming chat endpoints.
+- `routes/chat.py` — Text-only chat and streaming chat endpoints.
 - `routes/documents.py` — Document upload, listing, and deletion endpoints.
 - `routes/health.py` — Health and dependency-status endpoints.
 - `routes/telegram.py` — Telegram webhook endpoints.
@@ -96,7 +96,6 @@ These modules wrap external systems and keep their construction details in one p
 - `qdrant.py` — Qdrant vector-store client.
 - `redis.py` — Redis-backed cache client.
 - `reranker.py` — Remote cross-encoder reranker client.
-- `student_records.py` — Student-record repository.
 
 ### `src/config/` — Configuration and logging
 
@@ -109,7 +108,7 @@ This is the preferred location for configuration behavior. Avoid reading environ
 
 - `workflow.py` — Defines the graph, nodes, conditional routing, and workflow compilation.
 
-The graph coordinates intent routing, document processing, student-record lookup, retrieval, response generation, error handling, and output safety checks. Changes to the request flow generally belong here and in the node modules under `src/utils/nodes/`.
+The graph coordinates intent routing, retrieval, response generation, error handling, and output safety checks. Changes to the request flow generally belong here and in the node modules under `src/utils/nodes/`.
 
 ### `src/services/` — Application business logic
 
@@ -122,7 +121,6 @@ Services contain reusable operations that are independent of a particular transp
 - `intent.py` — User-intent classification support.
 - `response_generation.py` — LLM response-generation service.
 - `session_registry.py` — Session registry behavior.
-- `student_records.py` — Student-record lookup operations.
 
 ### `src/guardrails/` — Safety and traffic controls
 
@@ -142,15 +140,13 @@ This package contains the shared state, graph node implementations, tools, cache
   - `router.py` — Intent-based workflow routing.
   - `retrieval.py` — Query expansion, retrieval, merging, and confidence handling.
   - `response.py` — Response construction.
-  - `document_processing.py` — Document-processing node behavior.
-  - `student_record.py` — Student-record node behavior.
+  - `document_processing.py` — Document ingestion facade used by document management.
   - `error_handler.py` — Workflow error handling.
   - `llm.py` — Shared LLM node helpers.
   - `prompts/` — Prompt templates grouped by workflow purpose.
 - `tools/` — Tool functions exposed to the workflow:
   - `document.py` — Document-related operations.
   - `ocr.py` — OCR operations.
-  - `student.py` — Student-record operations.
   - `vector_store.py` — Vector-store operations.
 - `vector_store/` — Qdrant and retrieval implementations:
   - `collection.py` — Collection setup and management.
@@ -160,8 +156,7 @@ This package contains the shared state, graph node implementations, tools, cache
 
 ### `src/telegram_bot/` — Telegram integration
 
-- `adapter.py` — Telegram-to-application adapter.
-- `files.py` — Telegram file and image handling.
+- `adapter.py` — Text-only Telegram-to-application adapter.
 - `formatting.py` — Telegram response formatting.
 - `polling.py` — Development polling runner.
 

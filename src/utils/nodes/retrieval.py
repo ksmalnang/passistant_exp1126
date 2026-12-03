@@ -1,9 +1,11 @@
 """Retrieval node."""
 
+import asyncio
 import logging
 import re
 from typing import Any
 
+import tiktoken
 from langchain_core.messages import HumanMessage
 
 from src.clients.llm import get_rewrite_llm
@@ -12,8 +14,9 @@ from src.graph.expand import GraphExpander, build_graph_expander
 from src.services.contracts import DocumentRetriever
 from src.services.followup import JevFollowUpClassifier
 from src.utils.messages import conversation_transcript
+from src.utils.nodes.error_handler import RETRIEVAL_FAILURE_MESSAGE
 from src.utils.nodes.prompts import QUERY_REWRITE_PROMPT
-from src.utils.state import AgentState, DocumentType
+from src.utils.state import AgentState
 from src.utils.tools import VectorStoreTools
 
 logger = logging.getLogger(__name__)
@@ -40,8 +43,7 @@ class RetrievalNode:
         "ketentuan",
     )
 
-    # Domain terms that identify a query as policy/admin rather than personal student records.
-    # When present, the document-type filter is widened beyond TRANSCRIPT.
+    # Explicit policy topics should not inherit evidence from a previous topic.
     _POLICY_SCOPE_TERMS: tuple[str, ...] = (
         "ambil sks",
         "maksimal sks",
@@ -126,6 +128,9 @@ class RetrievalNode:
         settings = get_settings()
         self.top_k = settings.RETRIEVAL_TOP_K
         self.max_query_variants = settings.RETRIEVAL_MAX_QUERY_VARIANTS
+        self.candidate_multiplier = settings.RETRIEVAL_CANDIDATE_MULTIPLIER
+        self.context_token_budget = settings.RETRIEVAL_CONTEXT_TOKEN_BUDGET
+        self.chunk_encoding = settings.CHUNK_ENCODING
         self.graph_expander = graph_expander or build_graph_expander(settings)
 
     async def run(self, state: AgentState) -> dict:
@@ -147,12 +152,6 @@ class RetrievalNode:
             follow_up = await self._resolve_follow_up(
                 raw_query, history, state.session_id
             )
-            doc_type = self._resolve_document_type(
-                state.current_intent,
-                raw_query,
-                state.retrieval_scope,
-                follow_up=follow_up,
-            )
             queries = await self._build_queries(state, history, follow_up=follow_up)
             if not queries:
                 return {
@@ -165,11 +164,15 @@ class RetrievalNode:
                     ),
                 }
             merged_results: list[dict[str, Any]] = []
+            joint_ranking = self.vector_tools.retrieval_strategy == "reranker"
+            candidate_limit = self.top_k * self.candidate_multiplier
+            search_options: dict[str, Any] = {"rerank": False} if joint_ranking else {}
             query_results_list = await self.vector_tools.search_many(
                 queries=queries,
-                document_type=doc_type,
-                top_k=self.top_k,
+                document_type=None,
+                top_k=candidate_limit if joint_ranking else self.top_k,
                 score_threshold=0.2,
+                **search_options,
             )
             for query, query_results in zip(queries, query_results_list, strict=True):
                 merged_results = self._merge_results(merged_results, query_results, query)
@@ -179,28 +182,75 @@ class RetrievalNode:
                 if follow_up
                 else (queries[1] if len(queries) > 1 else queries[0])
             )
-            graph_trace: dict[str, Any] = {}
-            if self.graph_expander is not None:
-                merged_results, graph_trace = self.graph_expander.expand(
-                    canonical_query, merged_results, self.top_k
-                )
-            confidence, warning = self._score_retrieval_confidence(
-                query=canonical_query,
-                results=merged_results,
+            previous_evidence = (
+                await self.vector_tools.retain_current_chunks(state.conversation_evidence)
+                if state.conversation_evidence
+                else []
             )
             if (
                 follow_up
-                and state.conversation_evidence
+                and previous_evidence
                 and not self._looks_like_policy_scope(raw_query)
                 and not self._looks_personal_record(raw_query)
             ):
-                merged_results = self._pin_previous_evidence(
-                    merged_results, state.conversation_evidence
+                merged_results = self._pin_previous_evidence(merged_results, previous_evidence)
+            graph_trace: dict[str, Any] = {}
+            if joint_ranking:
+                merged_results = merged_results[:candidate_limit]
+            if self.graph_expander is not None and joint_ranking:
+                expanded_results, graph_trace = await asyncio.to_thread(
+                    self.graph_expander.expand, canonical_query, merged_results, self.top_k
+                )
+                graph_candidates = {
+                    str(result["chunk_id"]): result
+                    for result in expanded_results
+                    if result.get("origin") == "graph"
+                }
+                try:
+                    current_chunks = await self.vector_tools.fetch_chunks(list(graph_candidates))
+                except Exception as exc:
+                    logger.warning("Graph hydration failed; retaining Qdrant seeds: %s", exc)
+                    graph_trace["error"] = str(exc)
+                    current_chunks = []
+                seen = {self._result_key(result) for result in merged_results}
+                merged_results += [
+                    {**graph_candidates[str(chunk["chunk_id"])], **chunk}
+                    for chunk in current_chunks
+                    if self._result_key(chunk) not in seen
+                ]
+            if joint_ranking:
+                merged_results = await self.vector_tools.rank_candidates(
+                    canonical_query, merged_results
                 )
             merged_results = merged_results[: self.top_k]
-            if self.vector_tools.retrieval_strategy == "reranker":
+            if joint_ranking:
                 merged_results = await self.vector_tools.expand_neighbors(merged_results)
-            scope = doc_type.value if doc_type else "all"
+                encoding = tiktoken.get_encoding(self.chunk_encoding)
+                remaining = self.context_token_budget
+                packed = []
+                kept_seed_ids: set[str] = set()
+                for chunk in merged_results:
+                    if (
+                        chunk.get("origin") == "neighbor"
+                        and chunk.get("neighbor_of") not in kept_seed_ids
+                    ):
+                        continue
+                    size = len(encoding.encode(str(chunk.get("text") or ""), disallowed_special=()))
+                    if size <= remaining:
+                        packed.append(chunk)
+                        remaining -= size
+                        if chunk.get("origin") != "neighbor":
+                            kept_seed_ids.add(str(chunk["chunk_id"]))
+                merged_results = packed
+            confidence, warning = self._score_retrieval_confidence(
+                query=canonical_query,
+                results=[chunk for chunk in merged_results if chunk.get("origin") != "neighbor"],
+            )
+            if graph_trace:
+                graph_trace["selected_graph_chunk_ids"] = [
+                    chunk["chunk_id"] for chunk in merged_results if chunk.get("origin") == "graph"
+                ]
+            scope = "all"
             logger.info(
                 "Retrieved chunks",
                 extra={
@@ -215,6 +265,7 @@ class RetrievalNode:
             )
             return {
                 "retrieved_chunks": merged_results,
+                "previous_evidence": previous_evidence,
                 "graph_trace": graph_trace,
                 "resolved_query": canonical_query,
                 "retrieval_scope": scope,
@@ -224,38 +275,10 @@ class RetrievalNode:
             }
         except Exception as exc:
             logger.error("Retrieval failed: %s", exc)
-            return {"error": f"Document retrieval failed: {exc}"}
-
-    def _resolve_document_type(
-        self,
-        intent: str | None,
-        query: str | None = None,
-        previous_scope: str | None = None,
-        *,
-        follow_up: bool | None = None,
-    ) -> DocumentType | None:
-        """Resolve an optional document type filter, keeping a follow-up in its prior scope."""
-        normalized = query or ""
-        is_follow_up = (
-            self._looks_referential(normalized) if follow_up is None else follow_up
-        )
-        if (
-            previous_scope
-            and is_follow_up
-            and not self._looks_personal_record(normalized)
-            and not self._looks_like_policy_scope(normalized)
-        ):
-            if previous_scope == DocumentType.TRANSCRIPT.value:
-                return DocumentType.TRANSCRIPT
-            return None
-        if intent == "query_student":
-            if self._looks_like_policy_scope(normalized):
-                return None
-            return DocumentType.TRANSCRIPT
-        return None
+            return {"error": RETRIEVAL_FAILURE_MESSAGE}
 
     def _looks_like_policy_scope(self, query: str) -> bool:
-        """Detect mixed student-record wording that asks for policy/rule context."""
+        """Detect an explicit policy or administrative topic."""
         lowered = query.lower()
         return any(term in lowered for term in self._POLICY_SCOPE_TERMS)
 

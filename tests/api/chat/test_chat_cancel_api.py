@@ -6,15 +6,17 @@ from contextlib import suppress
 
 import pytest
 from langchain_core.messages import AIMessage
+from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, StateGraph
 
 from src.agent import PASsistantAgent
-from src.api.services import chat_service
+from src.api.services import ChatRouteService, chat_service
 from src.guardrails.rate_limit import InMemoryRateLimiter
 from src.services.contracts import AgentStreamUpdate
+from src.services.session_registry import InMemorySessionManager
 from src.utils.state import AgentState
 from tests.doubles import StoppableChatAgent
-from tests.factories import make_chat_payload, make_upload
+from tests.factories import make_chat_payload
 from tests.helpers import parse_sse_frames
 
 THREAD = "stop-test-thread"
@@ -29,12 +31,11 @@ def slow_agent(chat_backend):
     agent.release.set()
 
 
-def _post(client, path="/chat/stream", *, files=None):
+def _post(client, path="/chat/stream"):
     return asyncio.create_task(
         client.post(
             path,
             data=make_chat_payload(MESSAGE, thread_id=THREAD),
-            files=files,
         )
     )
 
@@ -58,7 +59,8 @@ async def test_cancel_sse_stops_agent_and_emits_one_terminal_event(api_client, s
     assert run.task.cancelled()
     frames = parse_sse_frames(stream.text)
     assert frames[-1]["event"] == "run.cancelled"
-    assert frames[-1]["data"]["response"] == "Jawaban awal."
+    assert frames[-1]["data"]["response"] == ""
+    assert "Jawaban awal." not in stream.text
     assert sum(frame["event"] == "run.cancelled" for frame in frames) == 1
     assert not any(frame["event"] in {"run.completed", "run.failed"} for frame in frames)
     assert [f["payload"]["sequence"] for f in frames] == list(range(1, len(frames) + 1))
@@ -67,14 +69,8 @@ async def test_cancel_sse_stops_agent_and_emits_one_terminal_event(api_client, s
     assert summaries[0].outcome == "cancelled"
 
 
-@pytest.mark.parametrize("with_files", [False, True])
-async def test_cancel_plain_chat_returns_409_and_next_turn_succeeds(
-    api_client, slow_agent, sample_pdf_bytes, with_files
-):
-    files = (
-        [make_upload("context.pdf", sample_pdf_bytes, "application/pdf")] if with_files else None
-    )
-    pending = _post(api_client, "/chat", files=files)
+async def test_cancel_plain_chat_returns_409_and_next_turn_succeeds(api_client, slow_agent):
+    pending = _post(api_client, "/chat")
     run = await _started(slow_agent)
 
     stopped = await api_client.post(f"/chat/{THREAD}/cancel")
@@ -169,7 +165,6 @@ async def test_stop_is_available_when_chat_rate_limit_is_exhausted(app, api_clie
 async def test_cancel_before_producer_starts_still_finishes(api_client, slow_agent):
     run = await chat_service._start_or_resume_run(
         message=MESSAGE,
-        files=None,
         thread_id=THREAD,
         last_event_id=None,
     )
@@ -205,6 +200,46 @@ async def test_cancel_finishes_all_subscribers_and_replay_does_not_restart(api_c
 
 async def _collect(events):
     return [event async for event in events]
+
+
+async def test_session_eviction_clears_checkpoints_without_interrupting_active_run():
+    checkpointer = InMemorySaver()
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def respond(state):
+        if state.session_id == "busy" and state.messages[-1].content == "Wait":
+            started.set()
+            await release.wait()
+        return {"draft_response": "Answer", "messages": [AIMessage(content="Answer")]}
+
+    graph = StateGraph(AgentState)
+    graph.add_node("generate_response", respond)
+    graph.set_entry_point("generate_response")
+    graph.add_edge("generate_response", END)
+    app = graph.compile(checkpointer=checkpointer)
+    sessions = InMemorySessionManager(
+        lambda thread: PASsistantAgent(thread, app_factory=lambda **_: app),
+        max_sessions=1,
+        on_evict=checkpointer.delete_thread,
+    )
+    service = ChatRouteService(sessions)
+    await service.handle_chat_message("First turn", "busy")
+    pending = asyncio.create_task(service.handle_chat_message("Wait", "busy"))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        await service.handle_chat_message("Other question", "other")
+        busy_config = {"configurable": {"thread_id": "busy"}}
+        assert sessions.contains("busy")
+        assert checkpointer.get(busy_config) is not None
+    finally:
+        release.set()
+        await asyncio.wait_for(pending, timeout=5)
+
+    await service.handle_chat_message("Next question", "third")
+    assert checkpointer.get(busy_config) is None
+    await service.handle_chat_message("Fresh turn", "busy")
+    values = (await app.aget_state(busy_config)).values
+    assert [message.content for message in values["messages"]] == ["Fresh turn", "Answer"]
 
 
 async def test_stop_propagates_into_the_real_langgraph_workflow(api_client, chat_backend):

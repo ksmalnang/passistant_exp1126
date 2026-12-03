@@ -13,9 +13,11 @@ flowchart LR
     QD --> SEED[Seed chunks + scores]
     SEED --> N4J[Neo4j: chunk -> entities -> typed relationships]
     N4J --> EXTRA[Bounded graph chunks]
-    SEED --> MERGE[Dedupe by chunk_id + evidence consolidation]
+    SEED --> MERGE[Dedupe by chunk_id + Qdrant hydration]
     EXTRA --> MERGE
-    MERGE --> GEN[Grounded generation]
+    MERGE --> RANK[Joint reranker against canonical query]
+    RANK --> TOP[Top-k seeds + bounded neighbor context]
+    TOP --> GEN[Grounded generation]
 ```
 
 Qdrant remains the source of chunk text and direct evidence. Neo4j stores the
@@ -136,19 +138,39 @@ relationship counts, extraction usage, and the consistency report.
 
 ## Query-time expansion
 
-`RetrievalNode` runs Qdrant retrieval first. When `GRAPH_RAG_ENABLED=true` and a
-Neo4j password is configured, `GraphExpander`:
+`RetrievalNode` runs Qdrant retrieval first. Graph candidate selection requires
+`RETRIEVAL_STRATEGY=reranker`, `GRAPH_RAG_ENABLED=true`, and a configured Neo4j
+password. Other retrieval strategies log a warning and use their Qdrant path.
+`GraphExpander`:
 
-1. Takes the seed chunk ids and finds their entities (bounded by
+1. Takes the top `GRAPH_RAG_SEED_CHUNKS` first-stage candidate ids (default 3)
+   and finds their entities (bounded by
    `GRAPH_RAG_MAX_ENTITY_FREQUENCY` to skip generic entities).
 2. Prefers entities named in the query when any are found.
 3. Traverses at most `GRAPH_RAG_MAX_HOPS` typed relationships in both directions.
-4. Fetches source chunks that mention the expanded entities, excluding seeds.
-5. Reserves at most `GRAPH_RAG_MAX_EXTRA_CHUNKS` context slots, keeping the
-   strongest direct seeds first. Graph chunks are marked `origin="graph"` and
-   carry the shared entity names.
+4. Proposes at most `GRAPH_RAG_MAX_EXTRA_CHUNKS` extra chunk ids (default 4),
+   excluding every existing Qdrant candidate.
+5. Preserves all direct candidates. `RetrievalNode` hydrates proposed graph ids
+   from Qdrant, dropping ids whose current text is missing. Graph chunks are
+   marked `origin="graph"` and carry the shared entity names.
 6. Returns the original seeds unchanged if Neo4j is unavailable, the query is
    routed away from graph expansion, or no reliable expansion is found.
+
+In reranker mode, query variants return first-stage candidates without separate
+reranker calls. The node merges and deduplicates them, retaining at most
+`RETRIEVAL_CANDIDATE_MULTIPLIER * RETRIEVAL_TOP_K` Qdrant candidates (default
+2 * k). After graph hydration, one reranker scores the entire pool against the
+same canonical query and selects at most k seeds. Graph candidates have no
+reserved final slots or fabricated relevance scores. With k=5 and the defaults,
+the final reranker sees at most 10 direct + 4 graph candidates.
+
+Neighbors are added after seed selection. `RETRIEVAL_CONTEXT_TOKEN_BUDGET`
+(default 8192, measured with `CHUNK_ENCODING`) limits the total chunk-text tokens.
+Whole chunks are packed in seed-first order, followed by neighbors whose parent
+seed was retained. Prompt instructions, conversation history, and answer tokens
+need their own room in the model context window. Confidence is calculated from
+the retained seeds. Graph hydration failure retains direct candidates for joint
+ranking; reranker failure follows the existing retrieval error path.
 
 Limits: `GRAPH_RAG_MAX_ENTITIES`, `GRAPH_RAG_MAX_EXTRA_CHUNKS`,
 `GRAPH_RAG_MAX_HOPS` (1-2), `GRAPH_RAG_TIMEOUT_SECONDS`, and
@@ -184,13 +206,14 @@ Graph-specific diagnostics are logged in `graph_trace` on the agent state:
 seed entity count, expanded entity count, extra chunk count, elapsed milliseconds,
 and the graph chunk ids.
 
-Measured offline ablation (2026-10-27, 65 baseline samples): graph expansion added
+Measured offline ablation of the previous reserved-slot design (2026-10-27,
+65 baseline samples): graph expansion added
 2.42 chunks on average to 53 samples, but because it reserves slots inside the fixed
 top-k budget it displaced direct seeds. The lexical reference-coverage proxy moved from
 0.7903 to 0.7833; no tested `max-extra`/routing setting improved it. GraphRAG is therefore
 left disabled by default and is **not** claimed as a quality improvement. Full RAGAS
 Candidate B/C scores are blocked pending a working judge quota; see
-`experiments/FINAL_RESULTS.md`.
+`experiments/archive/2026-10_rag_tuning/FINAL_RESULTS.md`.
 
 ## Limitations
 

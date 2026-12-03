@@ -150,9 +150,11 @@ class OCRReindexService:
         *,
         rebuild_text: bool,
     ) -> ReindexResult:
-        document = self._rebuild_document(entry, rebuild_text=rebuild_text)
         try:
+            document = self._rebuild_document(entry, rebuild_text=rebuild_text)
             indexing = await self._indexer.index_document(document, replace_existing=True)
+            if indexing.chunk_count == 0:
+                raise ValueError(" ".join(indexing.issues) or "No chunks were indexed.")
         except Exception as exc:
             logger.error(
                 "Reindexing failed",

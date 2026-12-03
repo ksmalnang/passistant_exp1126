@@ -296,3 +296,33 @@ class DocumentTools:
         if path.exists():
             path.unlink()
             logger.info("Deleted file: %s", file_path)
+
+    def remember_preserved_filename(self, document_id: str, filename: str) -> None:
+        """Keep the filename discoverable after its indexed points are removed."""
+        marker = self._preserved_filename_path(document_id)
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        pending = marker.with_suffix(f".{uuid.uuid4().hex}.tmp")
+        try:
+            pending.write_text(filename, encoding="utf-8")
+            pending.replace(marker)
+        finally:
+            pending.unlink(missing_ok=True)
+
+    def find_preserved_document_ids(self, filename: str) -> set[str]:
+        """Find retained raw uploads by their original filename."""
+        matches = set()
+        for marker in (self.raw_dir / ".preserved-documents").glob("*.txt"):
+            try:
+                if marker.read_text(encoding="utf-8") == filename:
+                    matches.add(marker.stem)
+            except FileNotFoundError:
+                continue
+        return matches
+
+    def forget_preserved_filename(self, document_id: str) -> None:
+        self._preserved_filename_path(document_id).unlink(missing_ok=True)
+
+    def _preserved_filename_path(self, document_id: str) -> Path:
+        if not re.fullmatch(r"[A-Za-z0-9._-]+", document_id):
+            raise ValueError("Invalid document ID.")
+        return self.raw_dir / ".preserved-documents" / f"{document_id}.txt"

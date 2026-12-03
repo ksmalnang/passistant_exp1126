@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 import tiktoken
 from pydantic import ValidationError
+from qdrant_client.http.models import UpdateResult, UpdateStatus
 
 from scripts import build_kb_index
 from src.config import get_settings
@@ -96,6 +97,7 @@ async def test_indexing_preserves_spans_pages_and_token_metadata(
         aembed_documents=AsyncMock(side_effect=lambda texts: [[0.1, 0.2] for _ in texts])
     )
     store = Mock()
+    store.client.upsert.return_value = UpdateResult(status=UpdateStatus.COMPLETED)
     store._get_embeddings.return_value = embeddings
     store._supports_bm25_vectors.return_value = False
     store.collection_name = "tokens"

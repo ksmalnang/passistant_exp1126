@@ -162,70 +162,13 @@ academic_service_keywords = (
     "sks ditempuh",
     "beban sks",
 )
-student_record_keywords = (
-    "my gpa",
-    "gpa",
-    "my grade",
-    "my grades",
-    "grade point average",
-    "my transcript",
-    "credits earned",
-    "academic standing",
-    "student id",
-    "my record",
-    "my records",
-    "record for",
-    "grades for",
-    "transcript for",
-    "ipk saya",
-    "ip saya",
-    "berapa ipk",
-    "berapa ip saya",
-    "nilai saya",
-    "nilai kuliah",
-    "hasil nilai",
-    "nilai semester",
-    "ip semester",
-    "ips",
-    "lihat nilai",
-    "cek nilai",
-    "nilai mata kuliah",
-    "nilai per mata kuliah",
-    "daftar nilai",
-    "rekap nilai",
-    "transkrip nilai",
-    "lihat transkrip",
-    "cek transkrip",
-    "download transkrip",
-    "transkrip akademik",
-    "jumlah sks saya",
-    "sks saya",
-    "status akademik saya",
-    "status mahasiswa saya",
-    "status aktif saya",
-    "nim saya",
-    "nomor induk mahasiswa",
-    "riwayat akademik",
-    "riwayat studi",
-    "rekam akademik",
-    "nilai saya semester ini",
-    "nilai saya semester lalu",
-    "ipk terbaru",
-    "transkrip terbaru",
-    "nilai terbaru",
-)
-
 valid_intents = {
-    "upload_document",
-    "query_student",
     "query_document",
     "general_chat",
 }
 
 INTENT_LABELS: dict[str, str] = {
-    "upload_document": "The user wants to upload, process, or extract text/data from a file (e.g., PDF, image, document).",
-    "query_student": "Coming Soon",
-    "query_document": "The user is asking about academic policies, graduate, courses, procedures, deadlines, services, or the contents of documents (uploaded or system-provided), including a follow-up that refers back to such a topic.",
+    "query_document": "The user is asking about academic policies, graduate, courses, procedures, deadlines, services, or the contents of documents (system-provided), including a follow-up that refers back to such a topic.",
     "general_chat": "A greeting or casual conversation, or a message with no academic referent even after resolving pronouns and ellipsis against the conversation history.",
 }
 
@@ -259,10 +202,8 @@ def _build_retrieval_intent(intent: str, user_text: str) -> dict[str, Any]:
 def _build_classification(intent: str, user_text: str) -> dict[str, Any]:
     """Build the full classification result dict from a raw intent string."""
     updates: dict[str, Any] = {"current_intent": intent}
-    if intent in {"query_document", "query_student"}:
+    if intent == "query_document":
         updates.update(_build_retrieval_intent(intent, user_text))
-    elif intent == "upload_document":
-        updates["requires_upload"] = True
     return updates
 
 
@@ -283,8 +224,6 @@ def classify_by_keyword(user_text: str) -> str | None:
     text_lower = user_text.lower()
     if _keyword_matches(text_lower, academic_service_keywords):
         return "query_document"
-    if _keyword_matches(text_lower, student_record_keywords):
-        return "query_student"
     return None
 
 
@@ -296,7 +235,7 @@ def classify_by_keyword(user_text: str) -> str | None:
 class JevIntentClassifier:
     """Classify intent using Jev (Choice primitive) with LLM fallback.
 
-    Uses a single Jev Choice question for the 5 known intents.
+    Uses a single Jev Choice question for the supported intents.
     If Jev's confidence is below the configured threshold, falls back
     to the existing LLM-based classification.
     """
@@ -355,8 +294,9 @@ class JevIntentClassifier:
                 instructions=(
                     "Classify the latest user message into exactly one intent "
                     "category, reading it in the context of the conversation. "
-                    "Prefer query_document unless the message explicitly asks "
-                    "about a specific student's own record data."
+                    "Use query_document for academic policies and indexed document "
+                    "contents. Personal record lookups and attachments are unavailable; "
+                    "use general_chat for those requests."
                 ),
                 criteria=INTENT_LABELS,
                 session_id=session_id,
@@ -538,9 +478,6 @@ class IntentClassifier:
 
         if _keyword_matches(text_lower, academic_service_keywords):
             return _build_retrieval_intent("query_document", user_text)
-
-        if _keyword_matches(text_lower, student_record_keywords):
-            return _build_retrieval_intent("query_student", user_text)
 
         try:
             llm = self._get_llm()

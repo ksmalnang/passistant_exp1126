@@ -459,16 +459,60 @@ async def test_cancel_running_job_stops_after_current_document(
     job_id = created.json()["job_id"]
     await asyncio.sleep(0)
 
-    cancelled = await api_client.delete(
-        f"/documents/reindex-jobs/{job_id}",
-        headers=ADMIN_HEADERS,
-    )
-    assert cancelled.status_code == 200
+    try:
+        active = runner.get_job(job_id)
+        assert active is not None
+        active["heartbeat_at"] = "2020-01-01T00:00:00+00:00"
+        reindex_backend.store.save(active)
 
-    release.set()
+        status = await api_client.get(f"/documents/reindex-jobs/{job_id}", headers=ADMIN_HEADERS)
+        assert status.json()["status"] == "running"
+        duplicate = await api_client.post("/documents/reindex-jobs", json={}, headers=ADMIN_HEADERS)
+        assert duplicate.status_code == 409
+
+        cancelled = await api_client.delete(
+            f"/documents/reindex-jobs/{job_id}",
+            headers=ADMIN_HEADERS,
+        )
+        assert cancelled.status_code == 200
+    finally:
+        release.set()
     job = await _wait_for_job(runner, job_id)
     assert job["status"] == "cancelled"
     assert job["processed"] == 1
+
+
+async def test_running_job_refreshes_heartbeat_during_a_document(
+    reindex_backend: ReindexBackend,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seed_ocr_cache(reindex_backend.cache, document_id="doc-1")
+    release, heartbeat = asyncio.Event(), asyncio.Event()
+    service = OCRReindexService(
+        cache=reindex_backend.cache, indexer=BlockingIndexer(release), locks=reindex_backend.locks
+    )
+    store = reindex_backend.store
+    runner = ReindexJobRunner(service, store)
+    refresh = store.refresh_heartbeat
+
+    def notify_on_refresh(job_id: str) -> None:
+        refresh(job_id)
+        heartbeat.set()
+
+    monkeypatch.setattr(ReindexJobStore, "heartbeat_interval", property(lambda _: 0.02))
+    monkeypatch.setattr(store, "refresh_heartbeat", notify_on_refresh)
+    created = runner.create_job(["doc-1"], rebuild_text=False)
+    job_id = created["job_id"]
+    try:
+        await asyncio.wait_for(heartbeat.wait(), timeout=3)
+        job = runner.get_job(job_id)
+        assert job is not None
+        assert job["status"] == "running"
+        assert job["processed"] == 0
+        assert job["heartbeat_at"] > created["heartbeat_at"]
+    finally:
+        release.set()
+        await _wait_for_job(runner, job_id)
 
 
 async def test_cancel_finished_job_returns_409(

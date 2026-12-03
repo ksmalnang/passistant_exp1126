@@ -15,7 +15,7 @@ sample is excluded from the mean and reported in `scored`.
 Baseline A is the existing Qdrant reranker pipeline, original response prompt, reasoning
 disabled, graph disabled. Dataset: `public_beta_v1_1.jsonl` (65 samples).
 
-Report: `experiments/results/reports/baseline_A_luna.json`.
+Report: `results/reports/baseline_A_luna.json`.
 
 The earlier judge `deepseek/deepseek-v4-flash-0731` produced
 faithfulness 0.8339 / recall 0.9051 / factual 0.5134 on the same responses
@@ -28,7 +28,7 @@ are **not comparable** with the gpt-6-luna numbers.
 
 `candidate_C1_v4_editor`: concise v4 response prompt + grounding editor, graph disabled.
 Full responses were captured to
-`experiments/results/fixtures/candidate_C1_v4_editor.json` (65 samples).
+`results/fixtures/candidate_C1_v4_editor.json` (65 samples).
 
 | metric | first 10 samples baseline | first 10 samples C1 | delta |
 |---|---:|---:|---:|
@@ -50,7 +50,7 @@ A working Qdrant + Neo4j graph was built from the same 920 chunks:
   Evaluation (22), Semester (19), Deadline (16), Scholarship (3), ElectiveGroup (8).
 - 150 rule-bearing chunks received cached LLM extraction; 48,076 prompt /
   39,414 completion tokens.
-- Graph manifest: `experiments/results/manifests/passistant_eval_v1.json`.
+- Graph manifest: `results/manifests/passistant_eval_v1.json`.
 
 Offline expansion diagnostic (no judge calls), using the baseline seed chunks and the
 reference text as a lexical coverage proxy:

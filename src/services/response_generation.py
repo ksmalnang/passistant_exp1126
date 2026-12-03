@@ -11,7 +11,7 @@ from langchain_core.messages import AIMessage, SystemMessage
 from src.clients.llm import get_response_llm
 from src.config import get_settings
 from src.guardrails.output_guard import OutputGuard
-from src.services.contracts import LLMProvider
+from src.services.contracts import InvokableLLM, LLMProvider
 from src.utils.nodes.prompts import GROUNDING_EDITOR_PROMPT, RESPONSE_SYSTEM_PROMPT
 from src.utils.state import AgentState, Citation
 
@@ -49,31 +49,12 @@ class ResponseContextBuilder:
         if state.current_intent:
             context_parts.append(f"User intent: {state.current_intent}")
 
-        if state.current_student_id and state.current_student_id in state.student_records:
-            student = state.student_records[state.current_student_id]
-            context_parts.append(
-                f"Current student: {student.full_name or 'Unknown'} (ID: {student.student_id})"
-            )
-
         if retrieved_chunks:
             context_parts.append("\nRelevant document excerpts:")
             context_parts.extend(self._build_retrieval_context(retrieved_chunks))
-            previous = self._build_previous_evidence(
-                state.conversation_evidence, retrieved_chunks
-            )
+            previous = self._build_previous_evidence(state.previous_evidence, retrieved_chunks)
             if previous:
                 context_parts.extend(previous)
-
-        if state.processed_documents:
-            last_doc = state.processed_documents[-1]
-            title = last_doc.document_title or last_doc.filename
-            context_parts.append(
-                f"\nLast processed document: {title} (status: {last_doc.processing_status.value})"
-            )
-            if last_doc.quality_warning:
-                context_parts.append(
-                    f"System note: ingestion quality warning for the last document: {last_doc.quality_warning}"
-                )
 
         if state.quality_warning:
             context_parts.append(f"System note: {state.quality_warning}")
@@ -295,6 +276,7 @@ class CitationBuilder:
         normalized = " ".join(text.split())
         if not normalized:
             return None
+        normalized = OutputGuard.mask_pii(normalized)
         if len(normalized) <= self._SNIPPET_LIMIT:
             return normalized
         return f"{normalized[: self._SNIPPET_LIMIT].rstrip()}..."
@@ -312,7 +294,7 @@ class GroundedAnswerEditor:
     ):
         self._llm_provider = llm_provider
         self._prompt = prompt or GROUNDING_EDITOR_PROMPT
-        self._llm = None
+        self._llm: InvokableLLM | None = None
 
     def edit(self, draft: str, excerpts: list[str]) -> str:
         """Return the draft with unsupported sentences removed or rewritten."""
@@ -321,14 +303,17 @@ class GroundedAnswerEditor:
         text = "\n\n".join(excerpts)[: self._MAX_EXCERPT_CHARS]
         prompt = self._prompt.replace("{excerpts}", text).replace("{draft}", draft)
         try:
-            response = self._get_llm().invoke(prompt)
+            llm = self._get_llm()
+            if llm is None:
+                return draft
+            response = llm.invoke(prompt)
         except Exception as exc:
             logger.warning("Grounding edit failed; returning the draft: %s", exc)
             return draft
         edited = str(response.content).strip()
         return edited or draft
 
-    def _get_llm(self):
+    def _get_llm(self) -> InvokableLLM | None:
         if self._llm is None:
             self._llm = self._llm_provider()
         return self._llm
@@ -357,16 +342,17 @@ class ResponseGenerationService:
         self._context_builder = context_builder or ResponseContextBuilder()
         self._citation_builder = citation_builder or CitationBuilder()
         self._llm_provider = llm_provider
-        if system_prompt is None and get_settings().RESPONSE_PROMPT_FILE:
-            system_prompt = get_settings().RESPONSE_PROMPT_FILE.read_text(encoding="utf-8")
+        settings = get_settings()
+        response_prompt_file = settings.RESPONSE_PROMPT_FILE
+        if system_prompt is None and response_prompt_file is not None:
+            system_prompt = response_prompt_file.read_text(encoding="utf-8")
         self._system_prompt = system_prompt
         self._output_guard = OutputGuard()
         self._llm = None
         self._editor = grounding_editor
-        if self._editor is None and get_settings().GROUNDING_EDITOR_ENABLED:
-            prompt = None
-            if get_settings().GROUNDING_EDITOR_PROMPT_FILE:
-                prompt = get_settings().GROUNDING_EDITOR_PROMPT_FILE.read_text(encoding="utf-8")
+        if self._editor is None and settings.GROUNDING_EDITOR_ENABLED:
+            editor_prompt_file = settings.GROUNDING_EDITOR_PROMPT_FILE
+            prompt = editor_prompt_file.read_text(encoding="utf-8") if editor_prompt_file else None
             self._editor = GroundedAnswerEditor(llm_provider=llm_provider, prompt=prompt)
 
     def generate(self, state: AgentState) -> dict[str, Any]:
@@ -434,29 +420,13 @@ class ResponseGenerationService:
                     "I found some document excerpts, but they may not directly answer the question. "
                     "The indexed context looks weak or off-topic."
                 )
-            return (
-                f"Based on available documents, I found: "
-                f"{top_chunk['text'][:300]} [{top_chunk['citation_id']}]"
-            )
-        if state.processed_documents:
-            last_doc = state.processed_documents[-1]
-            response = (
-                f"I processed {last_doc.filename} with status {last_doc.processing_status.value}."
-            )
-            if last_doc.quality_warning:
-                response = f"{response} Warning: {last_doc.quality_warning}"
-            return response
-        if state.current_student_id and state.current_student_id in state.student_records:
-            student = state.student_records[state.current_student_id]
-            return f"I found the record for {student.full_name or student.student_id}."
+            preview = self._output_guard.mask_pii(top_chunk["text"])[:300]
+            return f"Based on available documents, I found: {preview} [{top_chunk['citation_id']}]"
         if state.error:
             return f"I encountered an issue: {state.error}"
         if context != "No additional context available.":
             return f"I can help with that. Current context: {context}"
-        return (
-            "I can help with academic service questions, uploaded documents, "
-            "and student record questions."
-        )
+        return "I can help with academic service questions and indexed academic documents."
 
     def _process_citations(
         self, content: str, citations: list[Citation]

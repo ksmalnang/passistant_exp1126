@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
+from contextlib import suppress
 from datetime import UTC, datetime
 from functools import partial
 from typing import Any
@@ -73,7 +74,11 @@ class ReindexJobStore:
         job = self._read(job_id)
         if job is None:
             return None
-        if job.get("status") in {"queued", "running"} and self._is_stale(job):
+        if (
+            job_id != self._memory_active
+            and job.get("status") in {"queued", "running"}
+            and self._is_stale(job)
+        ):
             job["status"] = "failed"
             job["error"] = "interrupted"
             job["finished_at"] = _now()
@@ -113,6 +118,20 @@ class ReindexJobStore:
         payload = self._cache.get_json(ACTIVE_JOB_KEY)
         if isinstance(payload, dict) and payload.get("job_id") == job_id:
             self._cache.delete(ACTIVE_JOB_KEY)
+
+    @property
+    def heartbeat_interval(self) -> float:
+        """Refresh the owner record before either staleness or expiry."""
+        return max(0.1, min(self._stale_after_seconds, self._ttl_seconds) / 3)
+
+    def refresh_heartbeat(self, job_id: str) -> None:
+        if job_id != self._memory_active:
+            return
+        job = self._read(job_id)
+        if job is not None and job.get("status") == "running":
+            job["heartbeat_at"] = _now()
+            self.save(job)
+            self.set_active(job_id)
 
     def request_cancel(self, job_id: str) -> bool:
         """Flag a queued/running job for cancellation; False if not cancellable."""
@@ -209,6 +228,7 @@ class ReindexJobRunner:
         job["status"] = "running"
         job["heartbeat_at"] = _now()
         self._store.save(job)
+        heartbeat = asyncio.create_task(self._keep_alive(job_id))
         try:
             await self._service.reindex_many(
                 document_ids,
@@ -216,21 +236,29 @@ class ReindexJobRunner:
                 on_result=partial(self._record_result, job_id),
                 should_cancel=partial(self._cancelled, job_id),
             )
-        except Exception as exc:
-            logger.error("Reindex job failed", exc_info=True, extra={"job_id": job_id})
-            self._finalize(job_id, status="failed", error=str(exc))
-            return
-        finally:
-            self._store.clear_active(job_id)
-
-        current = self._store.get(job_id) or {}
-        if current.get("status") == "running":
+            current = self._store.get(job_id) or {}
             if current.get("cancel_requested"):
                 self._finalize(job_id, status="cancelled")
             elif int(current.get("failed", 0)) > 0:
                 self._finalize(job_id, status="completed_with_errors")
             else:
                 self._finalize(job_id, status="completed")
+        except asyncio.CancelledError:
+            self._finalize(job_id, status="failed", error="interrupted")
+            raise
+        except Exception as exc:
+            logger.error("Reindex job failed", exc_info=True, extra={"job_id": job_id})
+            self._finalize(job_id, status="failed", error=str(exc))
+        finally:
+            heartbeat.cancel()
+            with suppress(asyncio.CancelledError):
+                await heartbeat
+            self._store.clear_active(job_id)
+
+    async def _keep_alive(self, job_id: str) -> None:
+        while True:
+            await asyncio.sleep(self._store.heartbeat_interval)
+            self._store.refresh_heartbeat(job_id)
 
     def _record_result(self, job_id: str, result: ReindexResult) -> None:
         job = self._store.get(job_id)

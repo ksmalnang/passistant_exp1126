@@ -6,7 +6,7 @@ import logging
 from contextlib import ExitStack
 from typing import Any
 
-from src.clients.redis import RedisCache, get_cache
+from src.clients.redis import RedisCache, get_cache, invalidate_search_cache
 from src.services.document_locks import (
     DocumentLockedError,
     DocumentLockRegistry,
@@ -52,7 +52,11 @@ class DocumentDeletionService:
 
     def delete_documents(self, filename: str, *, keep_files: bool = False) -> list[str]:
         """Delete every document matching a filename, or raise if one is locked."""
-        document_ids = sorted(self.find_document_ids(filename))
+        matching_ids = self.find_document_ids(filename)
+        if not keep_files:
+            matching_ids.update(self._ocr_cache.find_by_filename(filename))
+            matching_ids.update(self._document_tools.find_preserved_document_ids(filename))
+        document_ids = sorted(matching_ids)
         if not document_ids:
             return []
 
@@ -64,9 +68,14 @@ class DocumentDeletionService:
                     raise DocumentLockedError(document_id)
 
             for document_id in document_ids:
-                raw_path = None if keep_files else self._resolve_raw_file(document_id)
+                raw_path = self._resolve_raw_file(document_id)
+                if keep_files and raw_path is not None:
+                    self._document_tools.remember_preserved_filename(document_id, filename)
                 with knowledge_base_lock:
-                    self._vs.delete_document_chunks(document_id)
+                    try:
+                        self._vs.delete_document_chunks(document_id)
+                    finally:
+                        invalidate_search_cache(self._cache)
                     if self._graph_indexer is not None:
                         try:
                             self._graph_indexer.delete_document(document_id)
@@ -77,12 +86,13 @@ class DocumentDeletionService:
                                 document_id,
                                 exc,
                             )
-                self._invalidate_search_cache(document_id)
+                self._cache.delete_prefix(f"doc:{document_id}:")
                 if keep_files:
                     continue
-                self._ocr_cache.delete(document_id)
                 if raw_path is not None:
                     self._document_tools.delete_file(str(raw_path))
+                self._ocr_cache.delete(document_id)
+                self._document_tools.forget_preserved_filename(document_id)
                 logger.info(
                     "Deleted document by filename",
                     extra={"deleted_filename": filename, "document_id": document_id},
@@ -93,11 +103,6 @@ class DocumentDeletionService:
         entry = self._ocr_cache.load(document_id)
         raw_name = entry.meta.raw_file if entry is not None else None
         return self._document_tools.resolve_stored_file(document_id, raw_name)
-
-    def _invalidate_search_cache(self, document_id: str) -> None:
-        """Drop cached retrieval results that may reference this document."""
-        self._cache.delete_prefix("search:")
-        self._cache.delete_prefix(f"doc:{document_id}:")
 
 
 _default_deletion_service: DocumentDeletionService | None = None

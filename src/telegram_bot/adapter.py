@@ -6,16 +6,7 @@ from typing import TYPE_CHECKING, Any
 from telegram import Bot, Message, Update
 from telegram.constants import ChatAction
 
-from src.config.settings import Settings
 from src.guardrails.input_guard import InputGuard
-from src.telegram_bot.files import (
-    TelegramFileDownloadError,
-    TelegramFileError,
-    TelegramFileTooLargeError,
-    TelegramUnsupportedFileTypeError,
-    extract_telegram_files,
-    get_effective_prompt,
-)
 from src.telegram_bot.formatting import format_telegram_response, split_telegram_messages
 
 if TYPE_CHECKING:
@@ -25,25 +16,22 @@ logger = logging.getLogger(__name__)
 _guard = InputGuard()
 
 WELCOME_MESSAGE = (
-    "Halo! 👋 Butuh bantuan soal layanan akademik atau data mahasiswa? Saya juga bisa membaca PDF atau gambar yang Anda kirim, "
-    "dengan atau tanpa caption. 📄"
+    "Halo! Kirim pertanyaan teks tentang layanan akademik atau dokumen akademik yang tersedia."
 )
-UNSUPPORTED_MESSAGE = "Oops! 😅 Saat ini aku cuma bisa baca teks, PDF, atau gambar ya. 📄"
+UNSUPPORTED_MESSAGE = "Chat hanya menerima pesan teks. Lampiran PDF dan gambar tidak didukung."
 GENERIC_ERROR_MESSAGE = "Waduh, lagi error nih 😅 Coba kirim ulang sebentar lagi ya!"
 REJECTED_MESSAGE = (
     "Permintaan itu tidak dapat diproses 🙂 Coba pertanyaan lain yang lebih relevan ya."
 )
-DOWNLOAD_ERROR_MESSAGE = "I could not download that file from Telegram."
 EMPTY_RESPONSE_MESSAGE = "I processed your request but have no response to provide."
 
 
 class TelegramBotAdapter:
     """Handle Telegram updates using the shared chat service."""
 
-    def __init__(self, chat_service: "ChatRouteService", bot: Bot, settings: Settings):
+    def __init__(self, chat_service: "ChatRouteService", bot: Bot):
         self._chat_service = chat_service
         self._bot = bot
-        self._settings = settings
 
     async def handle_update(self, update: Update) -> None:
         """Process a Telegram update. Failures are reported to the user, not raised."""
@@ -68,12 +56,6 @@ class TelegramBotAdapter:
 
         try:
             await self._handle_message(message, thread_id, log_extra)
-        except (TelegramFileTooLargeError, TelegramUnsupportedFileTypeError) as exc:
-            await self._send_text(chat_id, str(exc))
-        except TelegramFileDownloadError:
-            await self._send_text(chat_id, DOWNLOAD_ERROR_MESSAGE)
-        except TelegramFileError:
-            await self._send_text(chat_id, UNSUPPORTED_MESSAGE)
         except Exception:
             logger.exception("Telegram adapter failed", extra=log_extra)
             await self._send_text(chat_id, GENERIC_ERROR_MESSAGE)
@@ -88,13 +70,11 @@ class TelegramBotAdapter:
             await self._send_text(chat_id, WELCOME_MESSAGE)
             return
 
-        # Text wins; otherwise look for attached files (caption becomes the prompt).
-        files = [] if text else await extract_telegram_files(message, self._bot, self._settings)
-        if not text and not files:
+        if not text:
             await self._send_text(chat_id, UNSUPPORTED_MESSAGE)
             return
 
-        prompt = text or get_effective_prompt(message)
+        prompt = text
         verdict = _guard.validate(prompt)
         if not verdict.safe:
             await self._send_text(chat_id, REJECTED_MESSAGE)
@@ -102,14 +82,7 @@ class TelegramBotAdapter:
         prompt = verdict.sanitized or prompt.strip()
 
         await self._bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
-        if files:
-            response = await self._chat_service.handle_chat_upload(
-                message=prompt, files=files, thread_id=thread_id
-            )
-        else:
-            response = await self._chat_service.handle_chat_message(
-                message=prompt, thread_id=thread_id
-            )
+        response = await self._chat_service.handle_chat_message(message=prompt, thread_id=thread_id)
 
         await self._send_reply(chat_id, response.response)
         logger.info(

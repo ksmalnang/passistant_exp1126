@@ -13,6 +13,11 @@ from src.utils.state import AgentState
 from tests.doubles import FakeDecisionClient, FakeLLMProvider
 
 
+def test_supported_intents_only_include_documents_and_general_chat() -> None:
+    assert valid_intents == {"query_document", "general_chat"}
+    assert set(INTENT_LABELS) == valid_intents
+
+
 async def test_unit_006_intent_classifier_maps_known_messages() -> None:
     """Keyword-routed messages map to workflow intents without a Jev or LLM call."""
     provider = FakeLLMProvider(response="general_chat")
@@ -23,10 +28,6 @@ async def test_unit_006_intent_classifier_maps_known_messages() -> None:
     assert academic["current_intent"] == "query_document"
     assert academic["requires_retrieval"] is True
     assert academic["retrieval_query"] == "graduation requirements"
-
-    student = await classifier.classify("GPA saya berapa?")
-    assert student["current_intent"] == "query_student"
-    assert student["requires_retrieval"] is True
 
     # Keyword matches must not pay for a Jev or LLM round trip.
     assert decision.calls == 0

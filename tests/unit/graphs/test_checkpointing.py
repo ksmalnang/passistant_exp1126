@@ -14,32 +14,15 @@ from src.graphs.workflow import compile_app
 from src.utils.state import (
     AgentState,
     Citation,
-    DocumentType,
-    DocumentUpload,
-    ProcessingStatus,
-    StudentRecord,
 )
 
 SERDE_LOGGER = "langgraph.checkpoint.serde.jsonplus"
 
 
 def _state() -> AgentState:
-    document = DocumentUpload(
-        document_id="doc-1",
-        filename="handbook.pdf",
-        file_path="data/raw/doc-1.pdf",
-        mime_type="application/pdf",
-        file_size=10,
-        document_type=DocumentType.POLICY,
-        processing_status=ProcessingStatus.COMPLETED,
-    )
     return AgentState(
         messages=[HumanMessage(content="Syarat cuti akademik?")],
         citations=[Citation(id=1, document_id="doc-1", page=3, chunk_id="doc-1:chunk:0")],
-        pending_documents=[document],
-        processed_documents=[document],
-        current_document=document,
-        student_records={"test-student": StudentRecord(student_id="test-student")},
     )
 
 
@@ -54,10 +37,6 @@ def test_default_serializer_reads_existing_state_checkpoints_without_warnings(ca
     assert restored == values
     assert isinstance(restored["messages"][0], HumanMessage)
     assert isinstance(restored["citations"][0], Citation)
-    assert isinstance(restored["current_document"], DocumentUpload)
-    assert restored["current_document"].document_type is DocumentType.POLICY
-    assert restored["current_document"].processing_status is ProcessingStatus.COMPLETED
-    assert isinstance(restored["student_records"]["test-student"], StudentRecord)
     assert not [record for record in caplog.records if record.name == SERDE_LOGGER]
 
 
@@ -69,9 +48,6 @@ def test_default_agent_checkpoints_keep_citations_across_turns_without_warnings(
     values = {
         "messages": state.messages,
         "citations": state.citations,
-        "processed_documents": state.processed_documents,
-        "current_document": state.current_document,
-        "student_records": state.student_records,
     }
 
     with caplog.at_level(logging.WARNING, logger=SERDE_LOGGER):
@@ -81,9 +57,6 @@ def test_default_agent_checkpoints_keep_citations_across_turns_without_warnings(
 
     assert restored["citations"] == state.citations
     assert isinstance(restored["citations"][0], Citation)
-    assert isinstance(restored["processed_documents"][0], DocumentUpload)
-    assert isinstance(restored["current_document"], DocumentUpload)
-    assert isinstance(restored["student_records"]["test-student"], StudentRecord)
     assert [message.content for message in restored["messages"]] == [
         "Syarat cuti akademik?",
         "Jelaskan lagi",

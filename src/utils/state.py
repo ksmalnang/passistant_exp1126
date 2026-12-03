@@ -1,6 +1,6 @@
 """
 State schema definitions for the LangGraph agent.
-Defines the complete state structure for student records and document processing.
+Defines conversation state and shared document metadata.
 """
 
 from collections.abc import MutableSequence
@@ -96,33 +96,6 @@ class DocumentUpload(BaseModel):
     document_title: Optional[str] = Field(default=None)
 
 
-class StudentRecord(BaseModel):
-    """Structured student record extracted from documents or conversation."""
-
-    student_id: Optional[str] = Field(default=None)
-    full_name: Optional[str] = Field(default=None)
-    date_of_birth: Optional[str] = Field(default=None)
-    email: Optional[str] = Field(default=None)
-    phone: Optional[str] = Field(default=None)
-
-    # Academic information
-    program: Optional[str] = Field(default=None)
-    major: Optional[str] = Field(default=None)
-    gpa: Optional[float] = Field(default=None)
-    enrollment_date: Optional[str] = Field(default=None)
-    expected_graduation: Optional[str] = Field(default=None)
-
-    # Document references
-    document_ids: list[str] = Field(default_factory=list)
-
-    # Metadata
-    created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
-    updated_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
-    source: Optional[str] = Field(
-        default=None, description="Source of record (e.g., 'upload', 'conversation')"
-    )
-
-
 class Citation(BaseModel):
     """Source citation attached to a document-backed response."""
 
@@ -165,21 +138,9 @@ class AgentState(BaseModel):
     # --- Intent & Routing ---
     current_intent: Optional[str] = Field(
         default=None,
-        description="Classified intent (e.g., 'upload_document', 'query_student', 'general_chat')",
+        description="Classified intent ('query_document' or 'general_chat')",
     )
-    requires_upload: bool = Field(default=False)
     requires_retrieval: bool = Field(default=False)
-
-    # --- Document Processing ---
-    pending_documents: list[DocumentUpload] = Field(default_factory=list)
-    processed_documents: list[DocumentUpload] = Field(default_factory=list)
-    current_document: Optional[DocumentUpload] = Field(default=None)
-
-    # --- Student Records ---
-    student_records: dict[str, StudentRecord] = Field(
-        default_factory=dict, description="Map of student_id to StudentRecord"
-    )
-    current_student_id: Optional[str] = Field(default=None)
 
     # --- Retrieved Context ---
     retrieved_chunks: list[dict[str, Any]] = Field(default_factory=list)
@@ -187,6 +148,7 @@ class AgentState(BaseModel):
         default_factory=list,
         description="Chunks that grounded the most recent retrieval turn.",
     )
+    previous_evidence: list[dict[str, Any]] = Field(default_factory=list)
     retrieval_query: Optional[str] = Field(default=None)
     resolved_query: Annotated[str | None, keep_latest_text] = Field(
         default=None,
@@ -194,7 +156,7 @@ class AgentState(BaseModel):
     )
     retrieval_scope: Annotated[str | None, keep_latest_text] = Field(
         default=None,
-        description="Document scope from the most recent retrieval turn ('all' or 'transcript').",
+        description="Document scope from the most recent retrieval turn ('all').",
     )
     retrieval_warning: Optional[str] = Field(default=None)
     graph_trace: dict[str, Any] = Field(default_factory=dict)

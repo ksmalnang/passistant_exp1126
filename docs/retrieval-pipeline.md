@@ -10,10 +10,12 @@ The retrieval pipeline transforms a user question into relevant document context
 flowchart TD
     Q[User Question] --> QP[1. Query Processing]
     QP -->|"[q1, q2, q3]"| PS[2. Parallel Search]
-    PS -->|candidates| RR[3. Reranking]
-    RR -->|top-k| CS[4. Confidence Scoring]
-    CS --> NE[5. Neighbor Expansion - reranker only]
-    NE --> OUT[Retrieved Context]
+    PS -->|merge and dedupe| GP[Optional graph candidates hydrated from Qdrant]
+    GP --> RR[3. Joint Reranking]
+    RR -->|top-k| NE[4. Neighbor Expansion - reranker only]
+    NE --> PACK[Chunk-text token budget]
+    PACK --> CS[5. Confidence Scoring]
+    CS --> OUT[Retrieved Context]
 
     subgraph QP[1. Query Processing]
         direction LR
@@ -155,16 +157,18 @@ All vectors and metadata are upserted into Qdrant as individual points.
 
 ### Cache Invalidation
 
-On each document indexing:
-1. **Blanket invalidation** — all cached search results are cleared
-   (`delete_prefix("search:")`).
-2. **Per-document invalidation** — any cache entries scoped to the
-   specific document ID are also removed (`delete_prefix("doc:{id}:")`).
+Indexing and deletion advance the search cache revision and clear existing
+search keys. A lookup started under an older revision can only write to that
+revision's keys. Requests bypass the search cache when Redis cannot read its
+revision. Mutations also remove cache entries scoped to the document ID.
 
 The same invalidation runs when a document is deleted
 (`DELETE /documents/by-filename/{filename}`), which also removes the OCR cache
 directory and the raw file. Pass `?keep_files=true` to keep the cache and raw
 file while still deleting vectors and cached search results.
+
+During a later chat turn, prior evidence is checked against Qdrant before it
+can appear as source context. The chunk text and pages must still match.
 
 ## 3. Search Strategies
 
@@ -184,12 +188,18 @@ file while still deleting vectors and cached search results.
 ### Reranker (`RETRIEVAL_STRATEGY=reranker`)
 
 - First stage: same as RRF or similarity (wider candidate pool, 6x multiplier)
-- Second stage: cross-encoder reranker scores each candidate (OpenRouter provider primary, with automatic Jina AI fallback)
+- The retrieval node requests unranked candidates for every variant, merges by
+  `chunk_id`, and retains at most `RETRIEVAL_CANDIDATE_MULTIPLIER * top_k`
+  first-stage candidates (default 2 * k).
+- Optional GraphRAG adds up to `GRAPH_RAG_MAX_EXTRA_CHUNKS` candidates hydrated
+  from Qdrant. One cross-encoder call ranks the full pool against the canonical
+  query (OpenRouter provider primary, with automatic Jina AI fallback).
 - Final threshold: score > 0.0
 - After merging query variants and selecting the final top-k seeds, the retrieval
   node fetches each seed's previous and next chunk from Qdrant using the same
   `document_id` and `chunk_index - 1` / `chunk_index + 1`. Search methods return
-  ranked seeds; `expand_neighbors()` adds context after final seed selection.
+  ranked seeds by default; `search_many(..., rerank=False)` defers ranking for
+  this node. `expand_neighbors()` adds context after final seed selection.
 - Seed order and scores are preserved. Neighbors are appended once by `chunk_id`,
   even when adjacent seed windows overlap. Missing neighbors (including document
   boundaries) and legacy seeds without `chunk_index` are skipped.
@@ -197,10 +207,14 @@ file while still deleting vectors and cached search results.
   They carry `origin="neighbor"` and `neighbor_of=<seed chunk_id>`. Their `score`
   and `final_score` inherit the seed's context score; they are not reranked and
   do not receive a `reranker_score`.
-- Confidence is calculated before neighbor expansion. `RETRIEVAL_TOP_K` limits
+- `RETRIEVAL_CONTEXT_TOKEN_BUDGET` limits total chunk-text tokens (default 8192).
+  Whole seeds are packed first, then neighbors of retained seeds. Confidence is
+  calculated from the retained seeds. `RETRIEVAL_TOP_K` limits
   seeds; prompt context and citations also include their neighbors, for at most
   three times that number of chunks. Similarity and RRF modes keep their current
   top-k behavior. Previous-turn neighbors are not pinned as independent seeds.
+- Eligible previous-turn evidence for a follow-up is revalidated against Qdrant,
+  included within the merged candidate limit, and reranked for the current query.
 
 ### Score Fields
 
@@ -224,6 +238,9 @@ A custom 5-component model evaluates the final retrieved context to assign a con
 | `RETRIEVAL_TOP_K` | 5 | Maximum seed chunks; reranker mode also adds their ±1 document neighbors |
 | `RETRIEVAL_STRATEGY` | reranker | Ranking strategy |
 | `RERANKER_CANDIDATE_MULTIPLIER` | 6 | First-stage overfetch ratio |
+| `RETRIEVAL_CANDIDATE_MULTIPLIER` | 2 | Merged Qdrant candidate limit per final seed |
+| `RETRIEVAL_CONTEXT_TOKEN_BUDGET` | 8192 | Chunk-text token budget for seeds and neighbors |
+| `GRAPH_RAG_SEED_CHUNKS` | 3 | Top first-stage candidates used for graph traversal |
 | `CHUNK_SIZE_TOKENS` | 1024 | Maximum tokens per chunk |
 | `CHUNK_OVERLAP_TOKENS` | 128 | Target token overlap |
 | `CHUNK_ENCODING` | cl100k_base | Tiktoken encoding for chunk measurement |
@@ -240,9 +257,7 @@ Search results are cached in Redis with key based on:
 - Top-k and score threshold
 - Retrieval strategy and reranker config
 - BM25 settings
-
-Cache is automatically invalidated on document ingestion or deletion (`delete_prefix("search:")`).
-Per-document cache entries are also cleared on re-ingestion (`delete_prefix("doc:{id}:")`).
+- Search cache revision
 
 
 ## 7. Reindexing from Cache
@@ -250,9 +265,14 @@ Per-document cache entries are also cleared on re-ingestion (`delete_prefix("doc
 Reindexing rebuilds chunks and vectors from `pages.json` and never calls OCR.
 It reuses the ingestion helper `_build_ocr_result_from_pages`, so the page
 order, the `"\n\n"` page join, and page-number offsets are identical to a fresh
-ingest. Old points for the document are deleted right before the new upsert, so
-reindexing does not create duplicates. Documents ingested before OCR caching
-existed have no cache and must be re-uploaded.
+ingest. Reindex writes all replacement points before deleting the prior points.
+If an upsert fails, the prior points stay in place and the service attempts to
+remove any partially written replacements. A cache with no indexable text
+produces a failed result for that document. Documents ingested before OCR
+caching existed have no cache and must be re-uploaded.
+
+If deleting the prior points fails twice, reindex reports a failure and keeps
+the replacements searchable. Retrying reindex clears any remaining older points.
 
 By default the cached per-page text is used. With `rebuild_text` (API) or
 `--rebuild-text` (CLI), each page's text is re-derived from its cached layout
@@ -275,6 +295,7 @@ API endpoints (all require `X-Admin-Key` and the chat rate limit):
 | GET | `/documents/reindex-jobs/{job_id}` | Job progress and per-document results |
 | DELETE | `/documents/reindex-jobs/{job_id}` | Request cancellation |
 
-Bulk jobs run sequentially in a single process. The job record is stored in
-Redis under `reindex_job:{job_id}` with a TTL; a queued/running job whose
-heartbeat is stale is reported as `failed` with error `interrupted`.
+Bulk jobs run sequentially in a single process. The worker periodically refreshes
+the active job and its Redis TTL while processing documents. A stale queued or
+running record with no local owner is reported as `failed` with error
+`interrupted`.

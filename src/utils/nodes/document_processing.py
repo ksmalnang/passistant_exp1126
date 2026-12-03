@@ -10,7 +10,7 @@ from src.services.document_processing import (
     DocumentProcessingService,
 )
 from src.services.indexing import DocumentIndexingService
-from src.utils.state import AgentState, DocumentUpload
+from src.utils.state import DocumentUpload
 from src.utils.tools import DocumentTools, GLMOCRTool
 
 
@@ -42,41 +42,6 @@ class DocumentProcessingNode:
             processor=self._processing_service,
             indexer=resolved_indexer,
         )
-
-    async def run(self, state: AgentState) -> dict:
-        """
-        Process pending documents in state.
-
-        Args:
-            state: Current agent state with pending documents
-
-        Returns:
-            State updates with processed documents
-        """
-        if not state.pending_documents:
-            return {}
-        result = await self._processing_service.process_pending_documents(
-            state.pending_documents
-        )
-
-        updates = {
-            "processed_documents": state.processed_documents + result.processed_documents,
-            "pending_documents": [],
-        }
-        quality_warnings = [
-            document.quality_warning
-            for document in result.processed_documents
-            if document.quality_warning
-        ]
-        if quality_warnings:
-            updates["quality_warning"] = " ; ".join(quality_warnings)
-        if result.errors:
-            updates["error"] = "; ".join(result.errors)
-        return updates
-
-    async def _process_document(self, document: DocumentUpload) -> None:
-        """Run OCR and vector storage for a single document."""
-        await self._processing_service.process_document(document)
 
     def prepare_upload(self, file_bytes: bytes, filename: str) -> DocumentUpload:
         """

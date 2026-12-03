@@ -8,7 +8,7 @@ license = {text = "MIT"}
 authors = [
     {name = "Ksma Lnang", email = "ksmalnang@gmail.com"}
 ]
-keywords = ["passistant", "langgraph", "chatbot", "student-records", "academic-services", "rag", "qdrant", "ocr"]
+keywords = ["passistant", "langgraph", "chatbot", "academic-services", "rag", "qdrant", "ocr"]
 
 dependencies = [
     "aiofiles>=24.1.0",

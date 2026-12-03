@@ -94,23 +94,22 @@ async def test_api_04_chat_accepts_thread_id(
     assert len(scripted_backend.agents) == 1
 
 
-async def test_api_05_chat_accepts_multipart_file(
+@pytest.mark.parametrize("endpoint", ["/chat", "/chat/stream"])
+async def test_api_05_chat_rejects_attachments(
     api_client: httpx.AsyncClient,
-    scripted_backend: ChatBackend,
+    chat_backend: ChatBackend,
     valid_academic_message: str,
     sample_pdf_bytes: bytes,
+    endpoint: str,
 ) -> None:
     response = await api_client.post(
-        "/chat",
+        endpoint,
         data={"message": valid_academic_message},
         files=[make_upload("student-record.pdf", sample_pdf_bytes, "application/pdf")],
     )
 
-    assert response.status_code == 200
-    assert response.json()["documents_processed"] == 1
-    assert scripted_backend.last_agent.chat_calls == [
-        (valid_academic_message, [("student-record.pdf", sample_pdf_bytes)])
-    ]
+    assert response.status_code == 422
+    assert chat_backend.agents == []
 
 
 async def test_api_10_chat_masks_pii_and_system_prompt_leaks(

@@ -55,13 +55,14 @@ def _settings(**overrides):
         "GRAPH_RAG_MAX_ENTITY_FREQUENCY": 40,
         "GRAPH_RAG_MAX_HOPS": 1,
         "GRAPH_RAG_MAX_EXTRA_CHUNKS": 1,
+        "GRAPH_RAG_SEED_CHUNKS": 3,
         "GRAPH_RAG_ALLOWED_RELATIONSHIPS": ["REQUIRES"],
     }
     values.update(overrides)
     return SimpleNamespace(**values)
 
 
-def test_expansion_reserves_slots_and_marks_graph_origin() -> None:
+def test_expansion_preserves_all_candidates_and_marks_graph_origin() -> None:
     expander = GraphExpander(_Store(), _settings())
     seeds = [
         {"chunk_id": "kb:chunk:1", "text": "Cuti akademik.", "score": 0.9},
@@ -71,10 +72,30 @@ def test_expansion_reserves_slots_and_marks_graph_origin() -> None:
     results, trace = expander.expand("syarat cuti", seeds, top_k=2)
 
     assert trace["used"] is True
-    assert len(results) == 2
+    assert len(results) == 3
     assert results[0]["chunk_id"] == "kb:chunk:1"
-    assert results[1]["origin"] == "graph"
-    assert results[1]["chunk_id"] == "kb:chunk:2"
+    assert results[1]["chunk_id"] == "kb:chunk:3"
+    assert results[2]["origin"] == "graph"
+    assert results[2]["chunk_id"] == "kb:chunk:2"
+    assert "score" not in results[2]
+
+
+def test_expansion_uses_three_seeds_but_excludes_every_existing_candidate() -> None:
+    class RecordingStore(_Store):
+        def seed_entities(self, **kwargs):
+            assert kwargs["seed_chunk_ids"] == ["c0", "c1", "c2"]
+            return super().seed_entities(**kwargs)
+
+        def chunks_for_entities(self, **kwargs):
+            assert kwargs["exclude_chunk_ids"] == ["c0", "c1", "c2", "c3", "c4"]
+            assert kwargs["limit"] == 4
+            return super().chunks_for_entities(**kwargs)
+
+    expander = GraphExpander(RecordingStore(), _settings(GRAPH_RAG_MAX_EXTRA_CHUNKS=4))
+    results = [{"chunk_id": f"c{i}", "score": 1 - i / 10} for i in range(5)]
+    expanded, _ = expander.expand("syarat cuti", results, top_k=1)
+    assert expanded[:5] == results
+    assert len(expanded) == 6
 
 
 def test_expansion_falls_back_to_seeds_when_store_fails() -> None:

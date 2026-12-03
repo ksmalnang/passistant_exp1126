@@ -36,7 +36,6 @@ def main() -> None:
     application.bot_data["telegram_adapter"] = TelegramBotAdapter(
         chat_service=chat_service,
         bot=application.bot,
-        settings=settings,
     )
     application.add_handler(MessageHandler(filters.ALL, _handle_update))
     application.add_error_handler(_handle_error)

@@ -2,7 +2,6 @@
 
 import asyncio
 import logging
-import re
 import uuid
 from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import aclosing
@@ -14,7 +13,7 @@ from typing import Any
 from fastapi import UploadFile
 from langchain_core.messages import AIMessage
 
-from src.api.helpers import create_document_processor, read_upload_files
+from src.api.helpers import create_document_processor
 from src.api.models import (
     ChatCancelResponse,
     ChatResponse,
@@ -27,11 +26,9 @@ from src.config.logging import reset_log_context, set_log_context
 from src.guardrails.output_guard import OutputGuard
 from src.services.contracts import AgentStreamUpdate, ChatAgent, DocumentProcessor, SessionManager
 from src.telemetry import current_run, end_run, start_run
+from src.utils.nodes.error_handler import CHAT_FAILURE_MESSAGE, safe_error_message
 
 logger = logging.getLogger(__name__)
-
-UploadInput = list[UploadFile] | list[tuple[str, bytes]]
-FileTuples = list[tuple[str, bytes]]
 
 
 # --------------------------------------------------------------------------- #
@@ -62,62 +59,24 @@ def _citations(state: Any) -> list[Any]:
     return list(getattr(state, "citations", None) or [])
 
 
-def _next_delta(emitted_text: str, candidate_text: str) -> str:
-    """Return only the new suffix of a streamed assistant response."""
-    if not candidate_text:
-        return ""
-    if candidate_text.startswith(emitted_text):
-        return candidate_text[len(emitted_text) :]
-    return candidate_text
-
-
-_SENTENCE_BOUNDARY = re.compile(r"[.!?](?=\s)|\n")
-
-
-def _stable_prefix(text: str) -> str:
-    """Answer text up to the last sentence boundary.
-
-    Guarded PII patterns never span a sentence boundary, so holding back the
-    trailing fragment is what keeps streamed output as masked as the final text.
-    """
-    boundaries = list(_SENTENCE_BOUNDARY.finditer(text))
-    return text[: boundaries[-1].end()] if boundaries else ""
-
-
 def _stage_label(stage: str | None) -> str:
     if not stage:
         return "Processing request"
     return stage.replace("_", " ").strip().title()
 
 
-def _cursor_sequence(event_id: str | None, run_id: str) -> int:
-    """Sequence number from a resume cursor ("<run_id>:<n>" or a bare "<n>").
-
-    A cursor that belongs to a different run is ignored, so it can't make a
-    fresh run skip its first events.
-    """
-    if not event_id:
+def _cursor_sequence(event_id: str, run_id: str) -> int:
+    """Return zero when the cursor cannot identify an event for this run."""
+    if not isinstance(event_id, str):
         return 0
     prefix, _, sequence = event_id.rpartition(":")
-    if prefix and prefix != run_id:
+    if prefix != run_id:
         return 0
     try:
-        return int(sequence)
+        number = int(sequence)
     except ValueError:
         return 0
-
-
-async def _to_file_tuples(files: UploadInput) -> FileTuples:
-    """Normalize uploads from HTTP (UploadFile) and adapters ((name, bytes)).
-
-    Check for the tuple form instead of for `UploadFile`: the multipart parser
-    hands back Starlette's UploadFile, which is not a `fastapi.UploadFile`.
-    """
-    if not files:
-        return []
-    if isinstance(files[0], tuple):
-        return [(name or "upload", data) for name, data in files]  # type: ignore[misc]
-    return await read_upload_files(files)  # type: ignore[arg-type]
+    return number if str(number) == sequence else 0
 
 
 # --------------------------------------------------------------------------- #
@@ -133,6 +92,14 @@ class ChatRunMismatchError(ValueError):
 
 class ChatRunCancelledError(RuntimeError):
     """A non-streaming request was stopped before its answer completed."""
+
+
+class ChatRunFailedError(RuntimeError):
+    """A chat request failed with a client-safe error message."""
+
+
+class ChatRunResumeError(LookupError):
+    """The requested stream cursor is invalid or no longer retained."""
 
 
 @dataclass(slots=True)
@@ -151,7 +118,7 @@ class _RunStreamState:
     status: ChatRunStatus = "running"
     streaming: bool = True
     response: ChatResponse | None = None
-    exception: Exception | None = None
+    failure_message: str | None = None
 
 
 class ChatRouteService:
@@ -164,13 +131,7 @@ class ChatRouteService:
 
     async def handle_chat_message(self, message: str, thread_id: str | None = None) -> ChatResponse:
         """Send a plain chat message to an agent session."""
-        return await self._chat(message, None, thread_id)
-
-    async def handle_chat_upload(
-        self, message: str, files: UploadInput, thread_id: str | None = None
-    ) -> ChatResponse:
-        """Send a chat message with files to an agent session."""
-        return await self._chat(message, await _to_file_tuples(files), thread_id)
+        return await self._chat(message, thread_id)
 
     def stream_chat_message(
         self,
@@ -179,17 +140,7 @@ class ChatRouteService:
         last_event_id: str | None = None,
     ) -> AsyncIterator[ChatStreamEvent]:
         """Start or resume a streamed chat run."""
-        return self._stream(message, None, thread_id, last_event_id)
-
-    def stream_chat_upload(
-        self,
-        message: str,
-        files: UploadInput,
-        thread_id: str | None = None,
-        last_event_id: str | None = None,
-    ) -> AsyncIterator[ChatStreamEvent]:
-        """Start or resume a streamed chat run that includes files."""
-        return self._stream(message, files, thread_id, last_event_id)
+        return self._stream(message, thread_id, last_event_id)
 
     def encode_sse_event(self, event: ChatStreamEvent) -> str:
         """Encode a stream event as one SSE frame."""
@@ -197,12 +148,9 @@ class ChatRouteService:
             f"id: {event.event_id}\nevent: {event.event_type}\ndata: {event.model_dump_json()}\n\n"
         )
 
-    async def _chat(
-        self, message: str, files: FileTuples | None, thread_id: str | None
-    ) -> ChatResponse:
+    async def _chat(self, message: str, thread_id: str | None) -> ChatResponse:
         run = await self._start_or_resume_run(
             message=message,
-            files=files,
             thread_id=thread_id,
             last_event_id=None,
             streaming=False,
@@ -210,8 +158,8 @@ class ChatRouteService:
         await run.done.wait()
         if run.status == "cancelled":
             raise ChatRunCancelledError(f"Chat run '{run.run_id}' was cancelled.")
-        if run.exception is not None:
-            raise run.exception
+        if run.status == "failed":
+            raise ChatRunFailedError(run.failure_message or CHAT_FAILURE_MESSAGE)
         assert run.response is not None
         return run.response
 
@@ -242,41 +190,57 @@ class ChatRouteService:
     async def _stream(
         self,
         message: str,
-        files: UploadInput | None,
         thread_id: str | None,
         last_event_id: str | None,
     ) -> AsyncIterator[ChatStreamEvent]:
-        file_tuples = await _to_file_tuples(files) if files else None
-        run_state = await self._start_or_resume_run(
-            message=message,
-            files=file_tuples,
-            thread_id=thread_id,
-            last_event_id=last_event_id,
-        )
-        async for event in self._subscribe_to_run(run_state, last_event_id):
-            yield event
+        try:
+            run_state = await self._start_or_resume_run(
+                message=message,
+                thread_id=thread_id,
+                last_event_id=last_event_id,
+            )
+        except ChatRunResumeError as exc:
+            run_id = str(uuid.uuid4())
+            yield ChatStreamEvent(
+                event_id=f"{run_id}:1",
+                event_type="run.failed",
+                thread_id=thread_id or "",
+                run_id=run_id,
+                timestamp=datetime.now(UTC),
+                sequence=1,
+                data={"code": "RESUME_UNAVAILABLE", "message": str(exc), "retryable": False},
+            )
+            return
+        sequence = _cursor_sequence(last_event_id, run_state.run_id) if last_event_id else 0
+        async with aclosing(self._subscribe_to_run(run_state, sequence)) as events:
+            async for event in events:
+                yield event
 
     async def _start_or_resume_run(
         self,
         *,
         message: str,
-        files: FileTuples | None,
         thread_id: str | None,
         last_event_id: str | None,
         streaming: bool = True,
     ) -> _RunStreamState:
         """Return an existing resumable run or start a new one."""
-        agent, active_thread_id = self._session_manager.get_or_create(thread_id)
-
         async with self._run_lock:
-            # Forget runs whose session no longer exists.
-            self._active_runs = {
-                thread: run
-                for thread, run in self._active_runs.items()
-                if not run.done.is_set() or self._session_manager.contains(thread)
-            }
+            if last_event_id is not None:
+                retained = self._active_runs.get(thread_id) if thread_id is not None else None
+                if retained is not None and (
+                    0 < _cursor_sequence(last_event_id, retained.run_id) <= retained.sequence
+                ):
+                    self._session_manager.get_or_create(retained.thread_id)
+                    return retained
+                raise ChatRunResumeError("This stream can no longer be resumed.")
+
+            agent, active_thread_id = self._session_manager.get_or_create(
+                thread_id, protected=self._running_threads()
+            )
+            self._discard_evicted_runs()
             existing = self._active_runs.get(active_thread_id)
-            if existing is not None and (not existing.done.is_set() or last_event_id):
+            if existing is not None and not existing.done.is_set():
                 return existing
 
             run_state = _RunStreamState(
@@ -284,17 +248,22 @@ class ChatRouteService:
             )
             self._active_runs[active_thread_id] = run_state
             run_state.task = asyncio.create_task(
-                self._produce_run_events(
-                    run_state=run_state, agent=agent, message=message, files=files
-                )
+                self._produce_run_events(run_state=run_state, agent=agent, message=message)
             )
             return run_state
 
+    def _running_threads(self) -> set[str]:
+        return {thread for thread, run in self._active_runs.items() if not run.done.is_set()}
+
+    def _discard_evicted_runs(self) -> None:
+        for thread in tuple(self._active_runs):
+            if not self._session_manager.contains(thread):
+                del self._active_runs[thread]
+
     async def _subscribe_to_run(
-        self, run_state: _RunStreamState, last_event_id: str | None
-    ) -> AsyncIterator[ChatStreamEvent]:
+        self, run_state: _RunStreamState, last_sequence: int
+    ) -> AsyncGenerator[ChatStreamEvent, None]:
         """Replay buffered events, then stream live ones."""
-        last_sequence = _cursor_sequence(last_event_id, run_state.run_id)
         replay = [e for e in run_state.events if e.sequence > last_sequence]
 
         queue: asyncio.Queue[ChatStreamEvent | None] = asyncio.Queue()
@@ -316,15 +285,11 @@ class ChatRouteService:
         run_state: _RunStreamState,
         agent: ChatAgent,
         message: str,
-        files: FileTuples | None,
     ) -> None:
         """Drive agent streaming and broadcast normalized API events."""
         run_state.started.set()
         append = partial(self._append_event, run_state)
         guard = OutputGuard()
-        emitted_text = ""
-        answer_buffer = ""
-        streamed_response = False
         final_state: Any | None = None
         outcome = "aborted"
         intent: str | None = None
@@ -334,24 +299,8 @@ class ChatRouteService:
         assert telemetry is not None
         log_token = set_log_context(run_id=run_state.run_id, session_id=run_state.thread_id)
 
-        async def emit_delta(response_text: str) -> None:
-            nonlocal emitted_text
-            delta = _next_delta(emitted_text, response_text)
-            if delta:
-                telemetry.mark_first_token()
-                emitted_text = response_text
-                await append("message.delta", {"text": delta, "index": len(emitted_text)})
-
-        async def emit_answer_text(text: str, *, final: bool = False) -> None:
-            nonlocal answer_buffer, streamed_response
-            streamed_response = True
-            answer_buffer += text
-            guarded = guard.filter_response(
-                answer_buffer if final else _stable_prefix(answer_buffer)
-            )
-            await emit_delta(guarded)
-
         async def fail(reason: str) -> None:
+            run_state.failure_message = reason
             await append(
                 "run.failed",
                 {"code": "STREAM_EXECUTION_ERROR", "message": reason, "retryable": True},
@@ -366,17 +315,13 @@ class ChatRouteService:
             if run_state.cancel_requested:
                 raise asyncio.CancelledError
             async with aclosing(
-                self._agent_updates(agent, message, files, run_state.streaming)
+                self._agent_updates(agent, message, run_state.streaming)
             ) as updates:
                 async for update in updates:
                     if run_state.cancel_requested:
                         raise asyncio.CancelledError
-                    if update.kind == "token":
-                        await emit_answer_text(update.text)
-                    elif update.kind == "final":
+                    if update.kind == "final":
                         final_state = update.state
-                        if streamed_response:
-                            await emit_answer_text("", final=True)
                     elif update.kind == "status":
                         stage = update.node or "workflow"
                         duration_ms = telemetry.record_stage(stage)
@@ -386,40 +331,43 @@ class ChatRouteService:
                             duration_ms,
                             extra={"event": "stage", "stage": stage, "duration_ms": duration_ms},
                         )
+                        chunks = update.payload.get("retrieved_chunks")
+                        meta = {"chunk_count": len(chunks)} if isinstance(chunks, list) else {}
                         await append(
                             "run.status",
                             {
                                 "stage": stage,
                                 "label": _stage_label(update.node),
-                                "meta": update.payload,
+                                "meta": meta,
                             },
                         )
-                        if update.state is not None and not streamed_response:
-                            await emit_delta(_assistant_text(update.state) or "")
 
             if run_state.cancel_requested:
                 raise asyncio.CancelledError
             if final_state is None:
-                final_state = await agent.chat_with_state(message, files=files)
+                final_state = await agent.chat_with_state(message)
             if run_state.cancel_requested:
                 raise asyncio.CancelledError
-            response_text = _response_text(final_state)
-            if not streamed_response:
-                await emit_delta(response_text)
-
             intent = getattr(final_state, "current_intent", None)
-            run_state.response = ChatResponse(
-                response=response_text,
-                thread_id=run_state.thread_id,
-                intent=intent,
-                documents_processed=len(files or []),
-                citations=_citations(final_state),
-            )
             if error := getattr(final_state, "error", None):
                 outcome = "failed"
                 run_state.status = "failed"
-                await fail(str(error))
+                await fail(safe_error_message(error))
             else:
+                response_text = guard.filter_response(_response_text(final_state))
+                citations = _citations(final_state)
+                run_state.response = ChatResponse(
+                    response=response_text,
+                    thread_id=run_state.thread_id,
+                    intent=intent,
+                    documents_processed=0,
+                    citations=citations,
+                )
+                if response_text:
+                    telemetry.mark_first_token()
+                    await append(
+                        "message.delta", {"text": response_text, "index": len(response_text)}
+                    )
                 outcome = "completed"
                 run_state.status = "completed"
                 await append(
@@ -427,27 +375,24 @@ class ChatRouteService:
                     {
                         "response": response_text,
                         "intent": intent,
-                        "documents_processed": len(files or []),
+                        "documents_processed": 0,
                         "citations": [
                             c.model_dump(mode="json") if hasattr(c, "model_dump") else c
-                            for c in _citations(final_state)
+                            for c in citations
                         ],
                     },
                 )
         except asyncio.CancelledError:
             outcome = "cancelled"
             run_state.status = "cancelled"
-            await append(
-                "run.cancelled", {"message": "Chat run stopped.", "response": emitted_text}
-            )
+            await append("run.cancelled", {"message": "Chat run stopped.", "response": ""})
             raise
-        except Exception as exc:
+        except Exception:
             # Details go to the logs, not to the client.
             outcome = "failed"
             run_state.status = "failed"
-            run_state.exception = exc
             logger.error("Streaming run failed", exc_info=True)
-            await fail("The chat run failed unexpectedly.")
+            await fail(CHAT_FAILURE_MESSAGE)
         finally:
             summary = telemetry.summary()
             logger.info(
@@ -459,7 +404,7 @@ class ChatRouteService:
                     "event": "run_summary",
                     "outcome": outcome,
                     "intent": intent,
-                    "documents_processed": len(files or []),
+                    "documents_processed": 0,
                     "citations": len(_citations(final_state)) if final_state is not None else 0,
                     **summary,
                 },
@@ -468,14 +413,16 @@ class ChatRouteService:
             end_run(telemetry_token)
             run_state.done.set()
             for subscriber in list(run_state.subscribers):
-                await subscriber.put(None)
+                subscriber.put_nowait(None)
+            self._session_manager.prune(self._running_threads())
+            self._discard_evicted_runs()
 
     async def _agent_updates(
-        self, agent: ChatAgent, message: str, files: FileTuples | None, streaming: bool
+        self, agent: ChatAgent, message: str, streaming: bool
     ) -> AsyncGenerator[AgentStreamUpdate, None]:
         """Keep the existing agent entry point for each transport."""
         if streaming:
-            stream = agent.stream_chat(message, files=files)
+            stream = agent.stream_chat(message)
             try:
                 async for update in stream:
                     yield update
@@ -484,7 +431,7 @@ class ChatRouteService:
                 if close is not None:
                     await close()
         else:
-            state = await agent.chat_with_state(message, files=files)
+            state = await agent.chat_with_state(message)
             yield AgentStreamUpdate(kind="final", state=state)
 
     async def _append_event(

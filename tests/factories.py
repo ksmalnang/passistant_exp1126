@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-import uuid
 from typing import Any
 
-from src.utils.state import AgentState, Citation, StudentRecord
+from src.utils.state import AgentState, Citation
 
 FormData = dict[str, Any]
 
@@ -67,34 +66,6 @@ def make_citation(
         page=page,
         snippet=snippet,
     )
-
-
-def make_student_record(
-    *,
-    student_id: str | None = None,
-    full_name: str = "Aditya Pratama",
-    email: str | None = None,
-    gpa: float | None = 3.75,
-    program: str = "Informatics",
-) -> StudentRecord:
-    """Build a realistic student record for record-service scenarios."""
-    return StudentRecord(
-        student_id=student_id or f"STU_{uuid.uuid4().hex[:8].upper()}",
-        full_name=full_name,
-        email=email or "aditya.pratama@example.com",
-        gpa=gpa,
-        program=program,
-    )
-
-
-def make_record_query_by_id_message(student_id: str) -> str:
-    """Build a direct student-record lookup message by student id."""
-    return f"Show the student record for student id {student_id}."
-
-
-def make_record_query_by_email_message(email: str) -> str:
-    """Build a direct student-record lookup message by email address."""
-    return f"Please show the student record for {email}."
 
 
 def build_pdf_bytes(lines: list[str], *, font_size: int = 12) -> bytes:

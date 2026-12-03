@@ -60,7 +60,6 @@ def get_telegram_adapter() -> TelegramBotAdapter:
     return TelegramBotAdapter(
         chat_service=chat_service,
         bot=get_telegram_bot(),
-        settings=get_settings(),
     )
 
 
