@@ -18,15 +18,80 @@ from src.utils.state import AgentState, Citation
 logger = logging.getLogger(__name__)
 
 
+def order_chunk_windows(chunks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Group consecutive chunks from the same document in reading order, ranked by best seed."""
+    if len(chunks) <= 1:
+        return list(chunks)
+
+    seeds = [chunk for chunk in chunks if chunk.get("origin") != "neighbor"]
+    seed_ranks = {
+        str(chunk["chunk_id"]): rank
+        for rank, chunk in enumerate(seeds)
+        if chunk.get("chunk_id")
+    }
+    fallback_rank = len(chunks)
+
+    def chunk_rank(chunk: dict[str, Any], pos: int) -> int:
+        if chunk.get("origin") == "neighbor":
+            return seed_ranks.get(str(chunk.get("neighbor_of") or ""), fallback_rank + pos)
+        cid = chunk.get("chunk_id")
+        return seed_ranks[str(cid)] if cid and str(cid) in seed_ranks else pos
+
+    by_doc: dict[str, list[tuple[int, dict[str, Any]]]] = {}
+    unindexed_neighbors: dict[str, list[tuple[int, dict[str, Any]]]] = {}
+    groups: list[tuple[int, int, list[dict[str, Any]]]] = []
+
+    for pos, chunk in enumerate(chunks):
+        doc_id = chunk.get("document_id")
+        idx = chunk.get("chunk_index")
+        if doc_id and isinstance(idx, int):
+            by_doc.setdefault(str(doc_id), []).append((pos, chunk))
+        elif chunk.get("origin") == "neighbor" and chunk.get("neighbor_of"):
+            unindexed_neighbors.setdefault(str(chunk["neighbor_of"]), []).append((pos, chunk))
+        else:
+            groups.append((chunk_rank(chunk, pos), pos, [chunk]))
+
+    for _group_rank, _group_pos, items in groups:
+        cid = items[0].get("chunk_id")
+        if cid and str(cid) in unindexed_neighbors:
+            items.extend(neighbor for _, neighbor in unindexed_neighbors.pop(str(cid)))
+
+    for orphan_list in unindexed_neighbors.values():
+        for pos, neighbor in orphan_list:
+            groups.append((chunk_rank(neighbor, pos), pos, [neighbor]))
+
+    for doc_items in by_doc.values():
+        doc_items.sort(key=lambda pair: pair[1]["chunk_index"])
+        run: list[tuple[int, dict[str, Any]]] = []
+        for pos, chunk in doc_items:
+            if run and chunk["chunk_index"] != run[-1][1]["chunk_index"] + 1:
+                best = min(chunk_rank(item, item_pos) for item_pos, item in run)
+                first_pos = min(item_pos for item_pos, _ in run)
+                groups.append((best, first_pos, [item for _, item in run]))
+                run = []
+            run.append((pos, chunk))
+        if run:
+            best = min(chunk_rank(item, item_pos) for item_pos, item in run)
+            first_pos = min(item_pos for item_pos, _ in run)
+            groups.append((best, first_pos, [item for _, item in run]))
+
+    groups.sort(key=lambda entry: (entry[0], entry[1]))
+    ordered: list[dict[str, Any]] = []
+    for _, _, items in groups:
+        ordered.extend(items)
+    return ordered
+
+
 def _limit_context_chunks(chunks: list[dict[str, Any]], limit: int) -> list[dict[str, Any]]:
     seeds = [chunk for chunk in chunks if chunk.get("origin") != "neighbor"][:limit]
     seed_ids = {chunk["chunk_id"] for chunk in seeds if chunk.get("chunk_id")}
-    neighbors = [
+    kept = [
         chunk
         for chunk in chunks
-        if chunk.get("origin") == "neighbor" and chunk.get("neighbor_of") in seed_ids
+        if chunk in seeds
+        or (chunk.get("origin") == "neighbor" and chunk.get("neighbor_of") in seed_ids)
     ]
-    return seeds + neighbors
+    return order_chunk_windows(kept)
 
 
 class ResponseContextBuilder:
@@ -414,7 +479,15 @@ class ResponseGenerationService:
     ) -> str:
         """Return a basic response when no LLM credentials are configured."""
         if chunks:
-            top_chunk = chunks[0]
+            seeds = [chunk for chunk in chunks if chunk.get("origin") != "neighbor"]
+            pool = seeds or chunks
+            top_chunk = min(
+                pool,
+                key=lambda chunk: (
+                    int(chunk["seed_rank"]) if isinstance(chunk.get("seed_rank"), int) else 9999,
+                    -float(chunk.get("final_score", chunk.get("score", 0.0)) or 0.0),
+                ),
+            )
             if state.response_confidence and state.response_confidence < 0.45:
                 return (
                     "I found some document excerpts, but they may not directly answer the question. "

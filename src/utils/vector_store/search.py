@@ -301,6 +301,7 @@ class SearchOperations:
             query_filter=query_filter,
             top_k=top_k,
             score_threshold=score_threshold,
+            overfetch=rerank or self.retrieval_strategy != "reranker",
         )
         hydrated = self._hydrate_results(results)
         ordered = sorted(
@@ -337,6 +338,8 @@ class SearchOperations:
                 "document_type": payload.get("document_type"),
                 "chunk_type": payload.get("chunk_type"),
                 "chunk_index": payload.get("chunk_index"),
+                "start_char": payload.get("start_char"),
+                "end_char": payload.get("end_char"),
                 "source_locations": payload.get("source_locations", []),
             }
         return hydrated
@@ -475,6 +478,8 @@ class SearchOperations:
         query_filter: Filter | None,
         top_k: int,
         score_threshold: float,
+        *,
+        overfetch: bool = True,
     ) -> list[Any]:
         """Run the configured first-stage retriever.
 
@@ -483,6 +488,7 @@ class SearchOperations:
         fused score. Reranker mode also skips first-stage score filtering so the
         second-stage cross-encoder can decide the final ranking.
         """
+        candidate_limit = self._resolve_candidate_limit(top_k) if overfetch else max(top_k, 1)
         if self.retrieval_strategy in {"rrf", "reranker"} and self._supports_bm25_vectors():
             bm25_query = await asyncio.to_thread(self._build_bm25_vector, query, is_query=True)
             if bm25_query is not None:
@@ -491,6 +497,7 @@ class SearchOperations:
                     bm25_query=bm25_query,
                     query_filter=query_filter,
                     top_k=top_k,
+                    candidate_limit=candidate_limit,
                 )
         candidate_threshold = None if self.retrieval_strategy == "reranker" else score_threshold
         return await self._dense_search(
@@ -498,6 +505,7 @@ class SearchOperations:
             query_filter=query_filter,
             top_k=top_k,
             score_threshold=candidate_threshold,
+            candidate_limit=candidate_limit,
         )
 
     async def _dense_search(
@@ -506,6 +514,8 @@ class SearchOperations:
         query_filter: Filter | None,
         top_k: int,
         score_threshold: float | None,
+        *,
+        candidate_limit: int | None = None,
     ) -> list[Any]:
         """Run a dense-vector nearest-neighbor search."""
         return await asyncio.to_thread(
@@ -513,7 +523,7 @@ class SearchOperations:
             collection_name=self.collection_name,
             query=query_embedding,
             query_filter=query_filter,
-            limit=self._resolve_candidate_limit(top_k),
+            limit=candidate_limit or self._resolve_candidate_limit(top_k),
             score_threshold=score_threshold,
             with_payload=True,
         )
@@ -524,16 +534,18 @@ class SearchOperations:
         bm25_query: SparseVector,
         query_filter: Filter | None,
         top_k: int,
+        *,
+        candidate_limit: int | None = None,
     ) -> list[Any]:
         """Fuse dense and BM25-ranked candidates with Reciprocal Rank Fusion."""
-        candidate_limit = self._resolve_candidate_limit(top_k)
+        resolved_limit = candidate_limit or self._resolve_candidate_limit(top_k)
         dense_points, bm25_points = await asyncio.gather(
             asyncio.to_thread(
                 self._query_points,
                 collection_name=self.collection_name,
                 query=query_embedding,
                 query_filter=query_filter,
-                limit=candidate_limit,
+                limit=resolved_limit,
                 with_payload=True,
             ),
             asyncio.to_thread(
@@ -542,14 +554,14 @@ class SearchOperations:
                 query=bm25_query,
                 using=self.bm25_vector_name,
                 query_filter=query_filter,
-                limit=candidate_limit,
+                limit=resolved_limit,
                 with_payload=True,
             ),
         )
         return self._fuse_with_rrf(
             dense_points=dense_points,
             bm25_points=bm25_points,
-            limit=candidate_limit,
+            limit=resolved_limit,
         )
 
     def _fuse_with_rrf(

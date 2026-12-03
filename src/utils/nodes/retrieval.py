@@ -13,6 +13,7 @@ from src.config import get_settings
 from src.graph.expand import GraphExpander, build_graph_expander
 from src.services.contracts import DocumentRetriever
 from src.services.followup import JevFollowUpClassifier
+from src.services.response_generation import order_chunk_windows
 from src.utils.messages import conversation_transcript
 from src.utils.nodes.error_handler import RETRIEVAL_FAILURE_MESSAGE
 from src.utils.nodes.prompts import QUERY_REWRITE_PROMPT
@@ -113,6 +114,63 @@ class RetrievalNode:
         "hasil studi saya",
     )
     _MAX_CARRIED_CHUNKS = 2
+    _QUERY_RRF_K = 60
+    _WORD_PATTERN = re.compile(r"[a-z0-9]+")
+    _CONFIDENCE_STOPWORDS: frozenset[str] = frozenset(
+        {
+            "di",
+            "ke",
+            "dari",
+            "yang",
+            "dan",
+            "atau",
+            "untuk",
+            "pada",
+            "dalam",
+            "dengan",
+            "oleh",
+            "sebagai",
+            "adalah",
+            "itu",
+            "ini",
+            "ada",
+            "bisa",
+            "dapat",
+            "akan",
+            "sudah",
+            "telah",
+            "apa",
+            "siapa",
+            "kapan",
+            "dimana",
+            "bagaimana",
+            "gimana",
+            "berapa",
+            "kalau",
+            "kalo",
+            "jika",
+            "bila",
+            "apabila",
+            "saya",
+            "aku",
+            "gue",
+            "kak",
+            "min",
+            "ya",
+            "sih",
+            "dong",
+            "nih",
+            "nya",
+            "mahasiswa",
+            "kampus",
+            "universitas",
+            "pasundan",
+            "unpas",
+            "fakultas",
+            "prodi",
+            "jurusan",
+        }
+    )
 
     def __init__(
         self,
@@ -148,9 +206,15 @@ class RetrievalNode:
 
         raw_query = state.retrieval_query.strip()
         history = self._conversation_history(state)
+        has_prior_context = bool(
+            history or state.resolved_query or state.conversation_evidence
+        )
         try:
             follow_up = await self._resolve_follow_up(
-                raw_query, history, state.session_id
+                raw_query,
+                history,
+                state.session_id,
+                has_prior_context=has_prior_context,
             )
             queries = await self._build_queries(state, history, follow_up=follow_up)
             if not queries:
@@ -187,65 +251,87 @@ class RetrievalNode:
                 if state.conversation_evidence
                 else []
             )
-            if (
+            carry_follow_up = (
                 follow_up
-                and previous_evidence
+                and bool(previous_evidence)
                 and not self._looks_like_policy_scope(raw_query)
                 and not self._looks_personal_record(raw_query)
-            ):
-                merged_results = self._pin_previous_evidence(merged_results, previous_evidence)
+            )
             graph_trace: dict[str, Any] = {}
             if joint_ranking:
                 merged_results = merged_results[:candidate_limit]
-            if self.graph_expander is not None and joint_ranking:
-                expanded_results, graph_trace = await asyncio.to_thread(
-                    self.graph_expander.expand, canonical_query, merged_results, self.top_k
-                )
-                graph_candidates = {
-                    str(result["chunk_id"]): result
-                    for result in expanded_results
-                    if result.get("origin") == "graph"
-                }
-                try:
-                    current_chunks = await self.vector_tools.fetch_chunks(list(graph_candidates))
-                except Exception as exc:
-                    logger.warning("Graph hydration failed; retaining Qdrant seeds: %s", exc)
-                    graph_trace["error"] = str(exc)
-                    current_chunks = []
-                seen = {self._result_key(result) for result in merged_results}
-                merged_results += [
-                    {**graph_candidates[str(chunk["chunk_id"])], **chunk}
-                    for chunk in current_chunks
-                    if self._result_key(chunk) not in seen
-                ]
-            if joint_ranking:
+                if self.graph_expander is not None:
+                    expanded_results, graph_trace = await asyncio.to_thread(
+                        self.graph_expander.expand, canonical_query, merged_results, self.top_k
+                    )
+                    graph_candidates = {
+                        str(result["chunk_id"]): result
+                        for result in expanded_results
+                        if result.get("origin") == "graph"
+                    }
+                    try:
+                        current_chunks = await self.vector_tools.fetch_chunks(
+                            list(graph_candidates)
+                        )
+                    except Exception as exc:
+                        logger.warning("Graph hydration failed; retaining Qdrant seeds: %s", exc)
+                        graph_trace["error"] = str(exc)
+                        current_chunks = []
+                    seen = {self._result_key(result) for result in merged_results}
+                    merged_results += [
+                        {**graph_candidates[str(chunk["chunk_id"])], **chunk}
+                        for chunk in current_chunks
+                        if self._result_key(chunk) not in seen
+                    ]
+                if carry_follow_up:
+                    merged_results = merged_results + self._collect_previous_evidence(
+                        merged_results, previous_evidence
+                    )
                 merged_results = await self.vector_tools.rank_candidates(
                     canonical_query, merged_results
                 )
-            merged_results = merged_results[: self.top_k]
-            if joint_ranking:
-                merged_results = await self.vector_tools.expand_neighbors(merged_results)
+                seeds = merged_results[: self.top_k]
                 encoding = tiktoken.get_encoding(self.chunk_encoding)
                 remaining = self.context_token_budget
-                packed = []
+                kept_seeds: list[dict[str, Any]] = []
                 kept_seed_ids: set[str] = set()
-                for chunk in merged_results:
-                    if (
-                        chunk.get("origin") == "neighbor"
-                        and chunk.get("neighbor_of") not in kept_seed_ids
-                    ):
-                        continue
-                    size = len(encoding.encode(str(chunk.get("text") or ""), disallowed_special=()))
+                for rank, seed in enumerate(seeds, start=1):
+                    size = len(
+                        encoding.encode(str(seed.get("text") or ""), disallowed_special=())
+                    )
                     if size <= remaining:
-                        packed.append(chunk)
+                        kept_seeds.append({**seed, "seed_rank": rank})
                         remaining -= size
+                        kept_seed_ids.add(str(seed["chunk_id"]))
+                confidence, warning = self._score_retrieval_confidence(
+                    query=canonical_query,
+                    results=kept_seeds,
+                )
+                if kept_seeds:
+                    expanded = await self.vector_tools.expand_neighbors(kept_seeds)
+                    packed = list(kept_seeds)
+                    for chunk in expanded:
                         if chunk.get("origin") != "neighbor":
-                            kept_seed_ids.add(str(chunk["chunk_id"]))
-                merged_results = packed
-            confidence, warning = self._score_retrieval_confidence(
-                query=canonical_query,
-                results=[chunk for chunk in merged_results if chunk.get("origin") != "neighbor"],
-            )
+                            continue
+                        if chunk.get("neighbor_of") not in kept_seed_ids:
+                            continue
+                        size = len(
+                            encoding.encode(str(chunk.get("text") or ""), disallowed_special=())
+                        )
+                        if size <= remaining:
+                            packed.append(chunk)
+                            remaining -= size
+                    merged_results = order_chunk_windows(packed)
+                else:
+                    merged_results = []
+            else:
+                if carry_follow_up:
+                    merged_results = self._pin_previous_evidence(merged_results, previous_evidence)
+                merged_results = merged_results[: self.top_k]
+                confidence, warning = self._score_retrieval_confidence(
+                    query=canonical_query,
+                    results=merged_results,
+                )
             if graph_trace:
                 graph_trace["selected_graph_chunk_ids"] = [
                     chunk["chunk_id"] for chunk in merged_results if chunk.get("origin") == "graph"
@@ -304,16 +390,23 @@ class RetrievalNode:
         )
         return has_reference or has_phrase or has_suffix
 
-    def _pin_previous_evidence(
+    def _collect_previous_evidence(
         self,
         current: list[dict[str, Any]],
         previous: list[dict[str, Any]],
     ) -> list[dict[str, Any]]:
-        """Prefix a follow-up's results with the previous turn's evidence."""
         seen = {self._result_key(chunk) for chunk in current}
-        pinned: list[dict[str, Any]] = []
-        for chunk in previous:
-            if len(pinned) >= self._MAX_CARRIED_CHUNKS:
+        candidates = sorted(
+            enumerate(previous),
+            key=lambda pair: (
+                int(pair[1]["seed_rank"]) if isinstance(pair[1].get("seed_rank"), int) else 9999,
+                -float(pair[1].get("final_score", pair[1].get("score", 0.0)) or 0.0),
+                pair[0],
+            ),
+        )
+        carried: list[dict[str, Any]] = []
+        for _, chunk in candidates:
+            if len(carried) >= self._MAX_CARRIED_CHUNKS:
                 break
             if chunk.get("carried_forward") or chunk.get("origin") == "neighbor":
                 continue
@@ -322,9 +415,17 @@ class RetrievalNode:
                 continue
             if float(chunk.get("final_score", chunk.get("score", 0.0)) or 0.0) < 0.0:
                 continue
-            pinned.append({**chunk, "carried_forward": True})
+            carried.append({**chunk, "carried_forward": True})
             seen.add(key)
-        return pinned + current
+        return carried
+
+    def _pin_previous_evidence(
+        self,
+        current: list[dict[str, Any]],
+        previous: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Prefix a follow-up's results with the previous turn's evidence."""
+        return self._collect_previous_evidence(current, previous) + current
 
     def _conversation_history(self, state: AgentState) -> str:
         """Render the recent conversation for Jev and the query rewriter."""
@@ -336,9 +437,11 @@ class RetrievalNode:
         query: str,
         history: str,
         session_id: str | None,
+        *,
+        has_prior_context: bool = True,
     ) -> bool:
-        """Ask Jev whether the message needs the previous conversation."""
-        if self._follow_up_classifier is None:
+        """Ask Jev whether the message needs the previous conversation when prior turns exist."""
+        if not has_prior_context or self._follow_up_classifier is None:
             return self._looks_referential(query)
         verdict = await self._follow_up_classifier.needs_previous_context(
             query, history, session_id=session_id
@@ -443,19 +546,28 @@ class RetrievalNode:
         incoming: list[dict[str, Any]],
         query_variant: str,
     ) -> list[dict[str, Any]]:
-        """Merge per-query retrieval results by chunk id, keeping the highest score."""
-        merged: dict[str, dict[str, Any]] = {
-            self._result_key(result): self._tag_result(result, result.get("matched_query"))
-            for result in current
-        }
-        for result in incoming:
+        """Fuse per-query retrieval rankings by chunk id using cross-query RRF."""
+        merged: dict[str, dict[str, Any]] = {}
+        for rank, result in enumerate(current, start=1):
+            tagged_current = self._tag_result(result, result.get("matched_query"))
+            tagged_current.setdefault("query_rrf_score", 1.0 / (self._QUERY_RRF_K + rank))
+            tagged_current.setdefault("variant_hits", 1)
+            merged[self._result_key(result)] = tagged_current
+        for rank, result in enumerate(incoming, start=1):
             key = self._result_key(result)
             tagged = self._tag_result(result, query_variant)
+            rrf_increment = 1.0 / (self._QUERY_RRF_K + rank)
             if key not in merged:
+                tagged["query_rrf_score"] = rrf_increment
+                tagged["variant_hits"] = 1
                 merged[key] = tagged
                 continue
 
             existing = merged[key]
+            existing["query_rrf_score"] = (
+                float(existing.get("query_rrf_score") or 0.0) + rrf_increment
+            )
+            existing["variant_hits"] = int(existing.get("variant_hits") or 1) + 1
             if float(tagged.get("score") or 0.0) > float(existing.get("score") or 0.0):
                 existing.update(
                     {
@@ -486,9 +598,21 @@ class RetrievalNode:
 
         return sorted(
             merged.values(),
-            key=lambda item: float(item.get("score") or 0.0),
+            key=lambda item: (
+                float(item.get("query_rrf_score") or 0.0),
+                float(item.get("score") or 0.0),
+            ),
             reverse=True,
         )
+
+    def _extract_query_terms(self, query: str) -> set[str]:
+        tokens = self._WORD_PATTERN.findall(query.lower())
+        meaningful = {
+            token
+            for token in tokens
+            if len(token) > 1 and token not in self._CONFIDENCE_STOPWORDS
+        }
+        return meaningful or set(tokens)
 
     def _score_retrieval_confidence(
         self,
@@ -503,14 +627,15 @@ class RetrievalNode:
                 "contacting the academic office."
             )
 
-        query_terms = set(query.lower().split())
+        query_terms = self._extract_query_terms(query)
         scored_results: list[dict[str, Any]] = []
         overlap_hits = 0
         strong_hits = 0
         strategy = getattr(self.vector_tools, "retrieval_strategy", "similarity")
+        min_overlap = 0.30 if len(query_terms) > 1 else 1.0
         for result in results[:5]:
-            evidence_text = str(result.get("text") or "").lower()
-            overlap_terms = sorted(term for term in query_terms if term and term in evidence_text)
+            evidence_words = set(self._WORD_PATTERN.findall(str(result.get("text") or "").lower()))
+            overlap_terms = sorted(term for term in query_terms if term in evidence_words)
             overlap_ratio = len(overlap_terms) / max(1, len(query_terms))
             explicit_policy_support = self._result_has_explicit_policy_rule(result)
             annotated = dict(result)
@@ -518,7 +643,7 @@ class RetrievalNode:
             annotated["query_overlap_ratio"] = overlap_ratio
             annotated["explicit_policy_support"] = explicit_policy_support
             scored_results.append(annotated)
-            if overlap_terms:
+            if overlap_ratio >= min_overlap:
                 overlap_hits += 1
             if self._is_strategy_strong_hit(result, strategy):
                 strong_hits += 1
@@ -529,20 +654,30 @@ class RetrievalNode:
             if len(scored_results) > 1
             else max(top_score - 0.05, 0.0)
         )
+        top_overlap_ratio = float(scored_results[0].get("query_overlap_ratio") or 0.0)
         score_component = self._score_component(top_score, second_score, strategy)
         margin_component = self._margin_component(top_score, second_score, strategy)
-        overlap_component = overlap_hits / max(1, min(len(scored_results), 3))
+        overlap_component = min(overlap_hits / max(1, min(len(scored_results), 3)), 1.0)
         hit_component = min(strong_hits / 2, 1.0)
-        explicit_rule_component = 1.0 if scored_results[0].get("explicit_policy_support") else 0.0
+        explicit_rule_component = (
+            1.0
+            if scored_results[0].get("explicit_policy_support") and top_overlap_ratio >= min_overlap
+            else 0.0
+        )
         confidence = round(
-            (0.20 * score_component)
-            + (0.20 * margin_component)
-            + (0.20 * overlap_component)
-            + (0.10 * hit_component)
-            + (0.30 * explicit_rule_component),
+            min(
+                max(
+                    (0.20 * score_component)
+                    + (0.20 * margin_component)
+                    + (0.20 * overlap_component)
+                    + (0.10 * hit_component)
+                    + (0.30 * explicit_rule_component),
+                    0.0,
+                ),
+                1.0,
+            ),
             3,
         )
-        top_overlap_ratio = float(scored_results[0].get("query_overlap_ratio") or 0.0)
         if (
             confidence >= 0.45
             or self._has_clear_topical_match(

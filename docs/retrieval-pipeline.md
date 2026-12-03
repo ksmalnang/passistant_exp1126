@@ -8,27 +8,26 @@ The retrieval pipeline transforms a user question into relevant document context
 
 ```mermaid
 flowchart TD
-    Q[User Question] --> QP[1. Query Processing]
-    QP -->|"[q1, q2, q3]"| PS[2. Parallel Search]
-    PS -->|merge and dedupe| GP[Optional graph candidates hydrated from Qdrant]
-    GP --> RR[3. Joint Reranking]
-    RR -->|top-k| NE[4. Neighbor Expansion - reranker only]
-    NE --> PACK[Chunk-text token budget]
-    PACK --> CS[5. Confidence Scoring]
-    CS --> OUT[Retrieved Context]
+    Q["User Question"] --> QP["1. Query Processing (skip Jev on turn 1, up to 3 variants)"]
+    QP -->|"[original, rewritten, expanded]"| PS["2. Parallel Hybrid Search (Dense + BM25 -> Intra-query RRF)"]
+    PS -->|"Cross-Query RRF + cap 4x top_k"| GP["3. Enrichment: GraphRAG (from fresh pool) + Follow-up Evidence"]
+    GP --> RR["4. Joint Cross-Encoder Reranking"]
+    RR -->|"top-k seeds + token budget"| CS["5. Confidence Gate (seeds only)"]
+    CS -->|"non-empty seeds"| NE["6. Neighbor Expansion (+-1) + Contiguous Document Ordering"]
+    NE --> OUT["Retrieved Context"]
 
-    subgraph QP[1. Query Processing]
+    subgraph QP_SUB["Query Processing"]
         direction LR
-        LLM_R[LLM Rewrite]
-        SYN[Synonym Expand]
-        SEM[Semester Normalize]
+        LLM_R["LLM Rewrite"]
+        SYN["Synonym Expand"]
+        SEM["Semester Normalize"]
     end
 
-    subgraph PS[2. Parallel Search]
+    subgraph PS_SUB["Parallel Hybrid Search"]
         direction LR
-        E1[Embed + Dense]
-        B1[BM25 Sparse]
-        RRF[RRF Fusion]
+        E1["Embed + Dense"]
+        B1["BM25 Sparse"]
+        RRF["Intra-query RRF"]
     end
 ```
 
@@ -187,34 +186,14 @@ can appear as source context. The chunk text and pages must still match.
 
 ### Reranker (`RETRIEVAL_STRATEGY=reranker`)
 
-- First stage: same as RRF or similarity (wider candidate pool, 6x multiplier)
-- The retrieval node requests unranked candidates for every variant, merges by
-  `chunk_id`, and retains at most `RETRIEVAL_CANDIDATE_MULTIPLIER * top_k`
-  first-stage candidates (default 2 * k).
-- Optional GraphRAG adds up to `GRAPH_RAG_MAX_EXTRA_CHUNKS` candidates hydrated
-  from Qdrant. One cross-encoder call ranks the full pool against the canonical
-  query (OpenRouter provider primary, with automatic Jina AI fallback).
-- Final threshold: score > 0.0
-- After merging query variants and selecting the final top-k seeds, the retrieval
-  node fetches each seed's previous and next chunk from Qdrant using the same
-  `document_id` and `chunk_index - 1` / `chunk_index + 1`. Search methods return
-  ranked seeds by default; `search_many(..., rerank=False)` defers ranking for
-  this node. `expand_neighbors()` adds context after final seed selection.
-- Seed order and scores are preserved. Neighbors are appended once by `chunk_id`,
-  even when adjacent seed windows overlap. Missing neighbors (including document
-  boundaries) and legacy seeds without `chunk_index` are skipped.
-- Neighbors retain their own text, identity, filename, title, and source pages.
-  They carry `origin="neighbor"` and `neighbor_of=<seed chunk_id>`. Their `score`
-  and `final_score` inherit the seed's context score; they are not reranked and
-  do not receive a `reranker_score`.
-- `RETRIEVAL_CONTEXT_TOKEN_BUDGET` limits total chunk-text tokens (default 8192).
-  Whole seeds are packed first, then neighbors of retained seeds. Confidence is
-  calculated from the retained seeds. `RETRIEVAL_TOP_K` limits
-  seeds; prompt context and citations also include their neighbors, for at most
-  three times that number of chunks. Similarity and RRF modes keep their current
-  top-k behavior. Previous-turn neighbors are not pinned as independent seeds.
-- Eligible previous-turn evidence for a follow-up is revalidated against Qdrant,
-  included within the merged candidate limit, and reranked for the current query.
+- First stage: direct `search_similar(..., rerank=True)` calls overfetch `RERANKER_CANDIDATE_MULTIPLIER * top_k` candidates; joint multi-query retrieval via `search_many(..., rerank=False)` requests `RETRIEVAL_CANDIDATE_MULTIPLIER * top_k` unranked hybrid candidates per variant directly without double-multiplying.
+- Multi-query variants (up to `RETRIEVAL_MAX_QUERY_VARIANTS`, default 3: original, LLM rewrite, and deterministic synonym/semester expansion) are fused by `chunk_id` using Cross-Query Reciprocal Rank Fusion (`k=60`), retaining at most `RETRIEVAL_CANDIDATE_MULTIPLIER * top_k` fresh Qdrant candidates (default `4 * k`). First-turn queries with no prior conversation context skip the Jev follow-up classifier call.
+- Optional GraphRAG seeds traversal strictly from the fresh Qdrant pool (`GRAPH_RAG_SEED_CHUNKS`) plus query entities, adding up to `GRAPH_RAG_MAX_EXTRA_CHUNKS` candidates hydrated from Qdrant.
+- Eligible previous-turn evidence for a follow-up is revalidated against Qdrant and appended to the unified candidate pool (up to 2 chunks) without evicting fresh Qdrant or GraphRAG candidates.
+- One cross-encoder call ranks the unified pool against the canonical query (OpenRouter provider primary, with automatic Jina AI fallback), keeping candidates with `reranker_score > 0.0` up to `RETRIEVAL_TOP_K` seeds.
+- Seeds are packed within `RETRIEVAL_CONTEXT_TOKEN_BUDGET` (default 8192) and evaluated by Confidence Scoring first. When zero seeds remain, neighbor expansion is skipped.
+- For non-empty seeds, `expand_neighbors()` fetches each seed's `chunk_index - 1` / `chunk_index + 1` from Qdrant, packs neighbors of retained seeds within the remaining token budget, and orders consecutive chunks from the same document in natural reading order (`prev -> seed -> next`) grouped by best seed rank.
+- Neighbors retain their own text, identity, filename, title, and source pages. They carry `origin="neighbor"` and `neighbor_of=<seed chunk_id>`, inherit their seed's context score, and are not pinned as independent seeds on subsequent turns.
 
 ### Score Fields
 
@@ -236,9 +215,10 @@ A custom 5-component model evaluates the final retrieved context to assign a con
 | Parameter | Default | Description |
 |-----------|---------|-------------|
 | `RETRIEVAL_TOP_K` | 5 | Maximum seed chunks; reranker mode also adds their ±1 document neighbors |
-| `RETRIEVAL_STRATEGY` | reranker | Ranking strategy |
-| `RERANKER_CANDIDATE_MULTIPLIER` | 6 | First-stage overfetch ratio |
-| `RETRIEVAL_CANDIDATE_MULTIPLIER` | 2 | Merged Qdrant candidate limit per final seed |
+| `RETRIEVAL_STRATEGY` | similarity (code) / reranker | Ranking strategy |
+| `RETRIEVAL_MAX_QUERY_VARIANTS` | 3 | Maximum query variants searched per turn |
+| `RERANKER_CANDIDATE_MULTIPLIER` | 6 | First-stage overfetch ratio for standalone ranked searches |
+| `RETRIEVAL_CANDIDATE_MULTIPLIER` | 4 | Fresh Qdrant candidate pool per final seed in joint reranker mode |
 | `RETRIEVAL_CONTEXT_TOKEN_BUDGET` | 8192 | Chunk-text token budget for seeds and neighbors |
 | `GRAPH_RAG_SEED_CHUNKS` | 3 | Top first-stage candidates used for graph traversal |
 | `CHUNK_SIZE_TOKENS` | 1024 | Maximum tokens per chunk |

@@ -186,13 +186,13 @@ class Settings(BaseSettings):
         description="Maximum seed chunks; reranker mode also exposes their ±1 document neighbors",
     )
     RETRIEVAL_MAX_QUERY_VARIANTS: int = Field(
-        default=2,
+        default=3,
         ge=1,
         le=3,
         description="Maximum query variants searched per retrieval turn",
     )
     RETRIEVAL_CANDIDATE_MULTIPLIER: int = Field(
-        default=2,
+        default=4,
         ge=1,
         description="Maximum merged Qdrant candidates per final seed in joint reranker mode",
     )

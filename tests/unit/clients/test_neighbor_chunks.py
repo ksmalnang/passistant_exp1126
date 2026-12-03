@@ -140,23 +140,75 @@ async def test_unit_retrieval_adds_neighbors_after_final_reranked_top_k(
     update = await node.run(state)
 
     assert "error" not in update
-    expected = [
-        "a:chunk:1",
-        "a:chunk:0",
-        "a:chunk:2",
-    ]
-    if token_budget == 4:
-        expected = expected[:1]
-    elif token_budget == 1:
+    if token_budget == 8192:
+        expected = ["a:chunk:0", "a:chunk:1", "a:chunk:2"]
+    elif token_budget == 4:
+        expected = ["a:chunk:1"]
+    else:
         expected = []
         assert update["response_confidence"] == 0.0
         assert update["retrieval_warning"] is not None
     assert [chunk["chunk_id"] for chunk in update["retrieved_chunks"]] == expected
-    if expected:
+    if token_budget == 8192:
+        assert update["retrieved_chunks"][1]["chunk_index"] == 1
+        assert update["retrieved_chunks"][1]["reranker_score"] == 0.9
+    elif token_budget == 4:
         assert update["retrieved_chunks"][0]["chunk_index"] == 1
         assert update["retrieved_chunks"][0]["reranker_score"] == 0.9
     reranker.rerank.assert_called_once()
     assert len(reranker.rerank.call_args.kwargs["documents"]) == 8
+
+
+async def test_unit_contiguous_windows_keep_reading_order_per_span_and_avoid_double_overfetch(
+    store: VectorStoreTools,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.services.response_generation import CitationBuilder, ResponseContextBuilder
+
+    limits_seen: list[int] = []
+    orig_query_points = store._query_points
+
+    def spy_query_points(**kwargs):
+        limits_seen.append(kwargs["limit"])
+        return orig_query_points(**kwargs)
+
+    monkeypatch.setattr(store, "_query_points", spy_query_points)
+    await store.search_many(["tes"], top_k=6, rerank=False)
+    assert limits_seen == [6]
+
+    reranker = Mock()
+    reranker.rerank.side_effect = lambda *, query, documents: [
+        {"a excerpt 2": 0.95, "b excerpt 1": 0.85, "a excerpt 1": 0.80}.get(text, -0.5)
+        for text in documents
+    ]
+    monkeypatch.setattr("src.utils.vector_store.tools.get_reranker", lambda: reranker)
+    node = RetrievalNode(retriever=store, llm_provider=lambda: None)
+    node.top_k = 3
+    node.max_query_variants = 1
+    node.candidate_multiplier = 3
+
+    update = await node.run(
+        AgentState(
+            current_intent="query_document", requires_retrieval=True, retrieval_query="pendaftaran"
+        )
+    )
+    expected_ids = [
+        "a:chunk:0",
+        "a:chunk:1",
+        "a:chunk:2",
+        "a:chunk:3",
+        "b:chunk:0",
+        "b:chunk:1",
+    ]
+    assert [c["chunk_id"] for c in update["retrieved_chunks"]] == expected_ids
+
+    cited = CitationBuilder(limit=3).with_citation_ids(update["retrieved_chunks"])
+    assert [c["chunk_id"] for c in cited] == expected_ids
+    context_lines = ResponseContextBuilder(top_k=3)._build_retrieval_context(cited)
+    assert "a excerpt 0" in context_lines[1]
+    assert "a excerpt 1" in context_lines[2]
+    assert "a excerpt 2" in context_lines[3]
+    assert "a excerpt 3" in context_lines[4]
 
 
 @pytest.mark.parametrize("strategy", ["similarity", "rrf"])

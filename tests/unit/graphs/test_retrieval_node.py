@@ -171,12 +171,35 @@ async def test_unit_retrieval_rewrites_async_and_batches_variants() -> None:
 
 
 async def test_unit_retrieval_caps_generated_query_variants() -> None:
-    """A synonym expansion that would be a third variant is dropped."""
+    """Setting max_query_variants=2 drops a third expanded variant."""
     node, retriever, _ = _node("cuti")
+    node.max_query_variants = 2
 
     await node.run(_document_state("Bisakah saya mengambil cuti?"))
 
     assert retriever.searched == [["Bisakah saya mengambil cuti?", "cuti"]]
+
+
+async def test_unit_retrieval_retains_expanded_third_variant_by_default() -> None:
+    """Default Settings max_query_variants=3 keeps original, rewrite, and expansion."""
+    from src.config import Settings
+
+    defaults = Settings(_env_file=None)  # type: ignore[call-arg]
+    assert defaults.RETRIEVAL_MAX_QUERY_VARIANTS == 3
+    assert defaults.RETRIEVAL_CANDIDATE_MULTIPLIER == 4
+
+    node, retriever, _ = _node("syarat cuti semester 5")
+    node.max_query_variants = defaults.RETRIEVAL_MAX_QUERY_VARIANTS
+
+    await node.run(_document_state("Kak, gimana syarat cuti di semester 5?"))
+
+    assert retriever.searched == [
+        [
+            "Kak, gimana syarat cuti di semester 5?",
+            "syarat cuti semester 5",
+            "syarat cuti semester V cuti akademik",
+        ]
+    ]
 
 
 async def test_unit_retrieval_rewrite_receives_prior_turn() -> None:
@@ -427,8 +450,8 @@ async def test_unit_retrieval_does_not_treat_punya_as_a_reference() -> None:
     assert all("carried_forward" not in chunk for chunk in update["retrieved_chunks"])
 
 
-async def test_unit_retrieval_uses_jev_follow_up_verdict() -> None:
-    """Jev can mark a self-contained question as needing previous context."""
+async def test_unit_retrieval_skips_jev_without_prior_context() -> None:
+    """First-turn questions without history or memory skip the Jev HTTP call."""
     retriever = _RecordingRetriever()
     classifier = _FollowUpDecision(True)
     node = RetrievalNode(
@@ -438,6 +461,26 @@ async def test_unit_retrieval_uses_jev_follow_up_verdict() -> None:
     )
 
     await node.run(_document_state("Apa syarat cuti akademik?"))
+
+    assert classifier.calls == []
+    assert retriever.searched == [["Apa syarat cuti akademik?", "syarat cuti akademik"]]
+
+
+async def test_unit_retrieval_uses_jev_follow_up_verdict() -> None:
+    """Jev can mark a question as needing previous context when history exists."""
+    retriever = _RecordingRetriever()
+    classifier = _FollowUpDecision(True)
+    node = RetrievalNode(
+        retriever=retriever,
+        llm_provider=lambda: _RewriteLLM("syarat cuti akademik"),
+        follow_up_classifier=classifier,
+    )
+    state = _document_state("Apa syarat cuti akademik?")
+    state.messages.append(HumanMessage(content="Info perwalian dong"))
+    state.messages.append(AIMessage(content="Silakan cek panduan."))
+    state.messages.append(HumanMessage(content="Apa syarat cuti akademik?"))
+
+    await node.run(state)
 
     assert retriever.searched == [["syarat cuti akademik"]]
     assert classifier.calls[0][0] == "Apa syarat cuti akademik?"
@@ -452,8 +495,10 @@ async def test_unit_retrieval_jev_false_keeps_original_and_rewrite() -> None:
         llm_provider=lambda: _RewriteLLM("syarat cuti akademik"),
         follow_up_classifier=classifier,
     )
+    state = _document_state("kalau yang tadi gimana?")
+    state.resolved_query = "topik sebelumnya"
 
-    await node.run(_document_state("kalau yang tadi gimana?"))
+    await node.run(state)
 
     assert retriever.searched == [
         ["kalau yang tadi gimana?", "syarat cuti akademik"]
@@ -469,10 +514,185 @@ async def test_unit_retrieval_falls_back_to_heuristic_when_jev_is_uncertain() ->
         llm_provider=lambda: _RewriteLLM("syarat cuti akademik"),
         follow_up_classifier=classifier,
     )
+    state = _document_state("kalau yang tadi gimana?")
+    state.resolved_query = "topik sebelumnya"
 
-    await node.run(_document_state("kalau yang tadi gimana?"))
+    await node.run(state)
 
     assert retriever.searched == [["syarat cuti akademik"]]
+
+
+async def test_unit_cross_query_rrf_promotes_consensus_candidate(monkeypatch) -> None:
+    """A chunk corroborated across multiple variants outranks a single-variant spike."""
+    from src.config import get_settings
+
+    monkeypatch.setattr(get_settings(), "GRAPH_RAG_ENABLED", False)
+    seen_pool: list[str] = []
+
+    class ConsensusRetriever:
+        retrieval_strategy = "reranker"
+
+        async def retain_current_chunks(self, chunks):
+            return chunks
+
+        async def search_many(self, queries, **kwargs):
+            return [
+                [
+                    {"chunk_id": "spike-1", "text": "s1", "score": 0.99},
+                    {"chunk_id": "consensus", "text": "c", "score": 0.50},
+                ],
+                [
+                    {"chunk_id": "spike-2", "text": "s2", "score": 0.98},
+                    {"chunk_id": "consensus", "text": "c", "score": 0.50},
+                ],
+                [
+                    {"chunk_id": "spike-3", "text": "s3", "score": 0.97},
+                    {"chunk_id": "consensus", "text": "c", "score": 0.50},
+                ],
+            ][: len(queries)]
+
+        async def rank_candidates(self, query, results):
+            seen_pool[:] = [r["chunk_id"] for r in results]
+            return [{**r, "score": 0.8, "reranker_score": 0.8, "final_score": 0.8} for r in results]
+
+        async def expand_neighbors(self, results):
+            return results
+
+    node = RetrievalNode(
+        retriever=ConsensusRetriever(),  # type: ignore[arg-type]
+        llm_provider=lambda: _RewriteLLM("syarat cuti semester 5"),
+    )
+    node.top_k = 1
+    node.candidate_multiplier = 2
+
+    await node.run(_document_state("Kak, gimana syarat cuti di semester 5?"))
+
+    assert seen_pool[0] == "consensus"
+
+
+async def test_unit_follow_up_seeds_graph_from_fresh_hits_without_evicting_pool() -> None:
+    """GraphRAG seeds come from fresh Qdrant hits, and follow-up evidence adds to the pool."""
+    graph_seed_inputs: list[str] = []
+    reranked_ids: list[str] = []
+
+    class FakeExpander:
+        def expand(self, query, results, top_k):
+            graph_seed_inputs[:] = [r["chunk_id"] for r in results]
+            return [*results, {"chunk_id": "graph-1", "origin": "graph"}], {"used": True}
+
+    class FollowUpJointRetriever:
+        retrieval_strategy = "reranker"
+
+        async def retain_current_chunks(self, chunks):
+            return chunks
+
+        async def search_many(self, queries, **kwargs):
+            return [
+                [
+                    {"chunk_id": "fresh-1", "text": "f1", "score": 0.8},
+                    {"chunk_id": "fresh-2", "text": "f2", "score": 0.7},
+                ]
+            ]
+
+        async def fetch_chunks(self, chunk_ids):
+            return [{"chunk_id": cid, "text": "g1"} for cid in chunk_ids]
+
+        async def rank_candidates(self, query, results):
+            reranked_ids[:] = [r["chunk_id"] for r in results]
+            return [{**r, "score": 0.9, "reranker_score": 0.9, "final_score": 0.9} for r in results]
+
+        async def expand_neighbors(self, results):
+            return results
+
+    node = RetrievalNode(
+        retriever=FollowUpJointRetriever(),  # type: ignore[arg-type]
+        llm_provider=lambda: _RewriteLLM("aktif kuliah kembali baa"),
+        follow_up_classifier=_FollowUpDecision(True),
+        graph_expander=FakeExpander(),  # type: ignore[arg-type]
+    )
+    node.top_k = 1
+    node.candidate_multiplier = 2  # fresh pool cap = 2
+
+    state = _document_state("Kalau setelah itu dokumen ke BAA apa?")
+    state.resolved_query = "masa cuti akademik"
+    state.conversation_evidence = [
+        {"chunk_id": "old-1", "text": "cuti 2 tahun", "final_score": 0.95},
+        {"chunk_id": "old-2", "text": "biaya 5%", "final_score": 0.90},
+    ]
+
+    await node.run(state)
+
+    assert graph_seed_inputs == ["fresh-1", "fresh-2"]
+    assert reranked_ids == ["fresh-1", "fresh-2", "graph-1", "old-1", "old-2"]
+
+
+async def test_unit_empty_reranked_seeds_skip_neighbor_scroll_and_cap_confidence() -> None:
+    """Zero kept seeds skip expand_neighbors; stopword overlap never pushes confidence > 1.0."""
+    expand_called = False
+
+    class EmptyAfterRerankRetriever:
+        retrieval_strategy = "reranker"
+
+        async def retain_current_chunks(self, chunks):
+            return chunks
+
+        async def search_many(self, queries, **kwargs):
+            return [[{"chunk_id": "c1", "text": "noisy", "score": 0.5}]]
+
+        async def rank_candidates(self, query, results):
+            return []
+
+        async def expand_neighbors(self, results):
+            nonlocal expand_called
+            expand_called = True
+            return results
+
+    node = RetrievalNode(
+        retriever=EmptyAfterRerankRetriever(),  # type: ignore[arg-type]
+        llm_provider=lambda: None,
+        graph_expander=None,
+    )
+    node.graph_expander = None
+    update = await node.run(_document_state("tarif sewa helipad"))
+    assert expand_called is False
+    assert update["retrieved_chunks"] == []
+    assert update["response_confidence"] == 0.0
+
+    confidence, warning = node._score_retrieval_confidence(
+        query="Berapa tarif sewa helipad di gedung rektorat untuk mahasiswa",
+        results=[
+            {
+                "chunk_id": f"c{i}",
+                "text": "Mahasiswa di gedung wajib hadir untuk kuliah.",
+                "score": 0.39,
+                "reranker_score": 0.39,
+            }
+            for i in range(5)
+        ],
+    )
+    assert 0.0 <= confidence < 0.45
+    assert warning is not None
+
+
+async def test_unit_previous_evidence_carries_highest_seed_rank_despite_window_order() -> None:
+    """Contiguous reading order in conversation_evidence does not demote top-ranked seeds."""
+    retriever = _RankedRetriever(count=1)
+    node = RetrievalNode(
+        retriever=retriever,
+        llm_provider=lambda: _RewriteLLM("syarat cuti akademik"),
+        follow_up_classifier=_FollowUpDecision(True),
+    )
+    node._MAX_CARRIED_CHUNKS = 1  # type: ignore[misc]
+    state = _document_state("kalau biayanya?")
+    state.resolved_query = "cuti akademik"
+    state.conversation_evidence = [
+        {"chunk_id": "doc:0", "text": "intro", "final_score": 0.55, "seed_rank": 2},
+        {"chunk_id": "doc:1", "text": "main rule", "final_score": 0.95, "seed_rank": 1},
+    ]
+
+    update = await node.run(state)
+
+    assert update["retrieved_chunks"][0]["chunk_id"] == "doc:1"
 
 
 async def test_unit_retrieval_jev_verdict_controls_pinning() -> None:
