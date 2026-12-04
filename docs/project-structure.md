@@ -16,6 +16,7 @@ PASsistant/
 ├── .gitignore               # Files excluded from version control
 ├── LICENSE                  # MIT license
 ├── README.md                # Project overview and quick-start commands
+├── justfile                 # Cross-platform task runner recipes (setup, run, test, eval)
 ├── langgraph.json           # LangGraph deployment configuration
 ├── pyproject.toml           # Dependencies, CLI commands, and tool configuration
 └── uv.lock                  # Locked Python dependency versions
@@ -232,7 +233,7 @@ uv run pytest
 | Change Telegram behavior | `src/telegram_bot/` and `src/api/routes/telegram.py` |
 | Add or modify configuration | `src/config/settings.py` |
 | Add tests or fixtures | `tests/` and `tests/fixtures/` |
-| Change dependencies or developer commands | `pyproject.toml`, then refresh `uv.lock` |
+| Change dependencies or developer commands | `pyproject.toml` (then refresh `uv.lock`) and `justfile` |
 
 ## Dependency direction
 

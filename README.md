@@ -93,6 +93,7 @@ flowchart LR
 - Python 3.11+
 - [UV](https://docs.astral.sh/uv/getting-started/installation/) package manager
 - Docker (for Qdrant & Redis)
+- [just](https://just.systems) task runner *(optional, for shorthand commands in [`justfile`](justfile))*
 - API keys: OpenAI-compatible provider (e.g. OpenRouter), Zhipu AI (GLM-OCR), Jina AI (for reranking fallback, optional) - see [docs/api-keys.md](docs/api-keys.md) for how to obtain them.
 
 ### Setup
@@ -329,6 +330,35 @@ uv run ruff check .
 
 # Type check
 uv run basedpyright src/
+```
+
+### Task Runner (`justfile`)
+
+Common setup, run, quality, test, Docker infrastructure, indexing, GraphRAG, and RAGAS evaluation commands are grouped in [`justfile`](justfile) (works on Unix shells and Windows PowerShell):
+
+```bash
+# List all available recipes grouped by category
+just
+
+# Setup & run
+just setup              # Sync all extras and create .env from .env.example if missing
+just api                # Start FastAPI dev server (optional: just api 8080 0.0.0.0)
+just cli                # Launch interactive CLI chatbot
+just telegram           # Run Telegram bot in polling mode
+
+# Quality & tests
+just check              # Ruff format check + Ruff lint + BasedPyright
+just test               # Primary offline suite (tests/unit + tests/api)
+just verify             # Run check + test
+just test-system        # Opt-in live system tests (PASSISTANT_SYSTEM_TESTS=1)
+
+# Infrastructure, indexing, GraphRAG & evaluation
+just qdrant-up          # Start local Qdrant container (also: redis-up, neo4j-up, infra-down)
+just reindex-all        # Reindex all OCR-cached documents
+just graph-build --reset
+just graph-check
+just eval-validate tests/fixtures/eval/public_beta_v1_1.jsonl
+just clean              # Remove local tool caches and temporary .tmp_* test dirs
 ```
 
 ### Helper Scripts
