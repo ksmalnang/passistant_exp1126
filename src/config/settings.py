@@ -174,7 +174,7 @@ class Settings(BaseSettings):
     # --- Qdrant Vector Database ---
     QDRANT_URL: str = Field(default="http://localhost:6333")
     QDRANT_API_KEY: Optional[str] = Field(default=None)
-    QDRANT_COLLECTION_NAME: str = Field(default="student_documents_1.2")
+    QDRANT_COLLECTION_NAME: Optional [str] = Field(default=None)
     VECTOR_SIZE: int = Field(default=4096, description="Embedding vector dimension")
     RETRIEVAL_STRATEGY: Literal["similarity", "rrf", "reranker"] = Field(
         default="similarity",
@@ -183,7 +183,9 @@ class Settings(BaseSettings):
     RETRIEVAL_TOP_K: int = Field(
         default=5,
         ge=1,
-        description="Maximum seed chunks; reranker mode also exposes their ±1 document neighbors",
+        description=(
+            "Maximum seed chunks; rrf and reranker modes also expose their ±1 document neighbors"
+        ),
     )
     RETRIEVAL_MAX_QUERY_VARIANTS: int = Field(
         default=3,
@@ -199,7 +201,7 @@ class Settings(BaseSettings):
     RETRIEVAL_CONTEXT_TOKEN_BUDGET: int = Field(
         default=8192,
         ge=1,
-        description="Maximum chunk-text tokens for reranker seeds and their document neighbors",
+        description="Maximum chunk-text tokens for rrf/reranker seeds and their document neighbors",
     )
     GROUNDING_EDITOR_ENABLED: bool = Field(
         default=False,

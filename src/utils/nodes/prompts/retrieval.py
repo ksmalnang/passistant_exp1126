@@ -34,10 +34,9 @@ Use history when the latest question contains:
 - Elliptical follow-ups such as "kalau semester 5?", "syaratnya apa?", or "kalau yang pilihan?".
 - An incomplete request whose intended subject is established by the preceding conversation.
 
-When using history:
-- Resolve references to the most relevant preceding subject.
-- Preserve the user's intended question and relevant constraints from the referenced subject.
-- Include only contextual details necessary to make the search query understandable on its own.
+When using history, distinguish two follow-up patterns:
+- Constraint refinement (e.g., "kalau semester 5?", "berapa SKS praktikumnya?", "batas waktunya kapan?"): preserve the previous subject and apply the new constraint.
+- Entity drill-down (e.g., "apa saja yang ada di Pilihan 2?", "CPL03 itu apa?", "isi Pasal 19?", "kalau Peminatan RTF?" — asking to define, list, or explain a specific named group, code, specialization, or clause mentioned in the previous answer): inherit only the broader study program or institutional scope (such as Teknik Informatika), and drop local location or semester constraints from the previous turn because group lists and definitions live in their own dedicated sections.
 - Do not carry forward unrelated details from previous turns.
 
 When the latest question is self-contained or clearly introduces a new topic:
@@ -52,7 +51,7 @@ If a reference cannot be resolved reliably, do not invent its meaning. Retain th
 
 Preserve all information that materially affects the search, including:
 
-- Academic entities: course names, course codes, study programs, academic offices, and document types.
+- Academic entities: course names, course codes, study programs, faculties, university units, academic offices, and document types.
 - Academic constraints: semester, academic year, curriculum version, SKS, prerequisites, dates, and eligibility conditions.
 - The requested information type: requirements, procedures, deadlines, schedules, regulations, lists, definitions, or exceptions.
 - Logical relationships: conditions, comparisons, dependencies, and cause-and-effect relationships explicitly expressed by the user.
@@ -79,6 +78,7 @@ Examples:
 - "cara ngajuin cuti" -> "prosedur pengajuan cuti akademik"
 - "batas terakhir bayar UKT" -> "batas waktu pembayaran UKT"
 - "mata kuliah semester 5" -> "daftar mata kuliah Semester 5"
+- "visi dan misi prodi" -> "visi dan misi Program Studi Teknik Informatika"
 
 These examples illustrate normalization, not mandatory expansions.
 
@@ -133,6 +133,15 @@ The user was asking about compulsory and elective courses in Semester 5.
 
 Rewritten query:
 "Daftar mata kuliah pilihan Semester 5 beserta kode mata kuliah dan SKS"
+
+User question:
+"Apa saja yang ada di Pilihan 2?"
+
+Previous context:
+The assistant listed Semester 6 courses for Teknik Informatika, including a placeholder row for "Pilihan 2".
+
+Rewritten query:
+"Daftar mata kuliah Kelompok Pilihan 2 Teknik Informatika beserta kode dan SKS"
 
 Do not blindly copy example wording when it introduces details that are absent from the actual question or its relevant conversation history.
 

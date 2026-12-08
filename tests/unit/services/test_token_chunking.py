@@ -135,3 +135,62 @@ async def test_indexing_preserves_spans_pages_and_token_metadata(
         if payload["end_char"] > len(first) + 2:
             pages.append({"page": 2})
         assert payload["source_locations"] == pages
+
+
+async def test_indexing_attaches_section_breadcrumbs_without_mutating_chunk_text(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = get_settings()
+    monkeypatch.setattr(settings, "CHUNK_SIZE_TOKENS", 40)
+    monkeypatch.setattr(settings, "CHUNK_OVERLAP_TOKENS", 0)
+    monkeypatch.setattr(settings, "GRAPH_SYNC_ENABLED", False)
+    monkeypatch.setattr("src.services.indexing.get_cache", Mock)
+    embedded_inputs: list[str] = []
+
+    async def fake_embed(texts: list[str]) -> list[list[float]]:
+        embedded_inputs.extend(texts)
+        return [[0.1, 0.2] for _ in texts]
+
+    store = Mock()
+    store.client.upsert.return_value = UpdateResult(status=UpdateStatus.COMPLETED)
+    store._get_embeddings.return_value = SimpleNamespace(aembed_documents=fake_embed)
+    store._supports_bm25_vectors.return_value = False
+    store.collection_name = "breadcrumbs"
+
+    section_one = (
+        "## II.4. Program Studi Teknik Informatika\n"
+        "Profil ringkas program studi teknik informatika universitas pasundan bandung.\n\n"
+        "## Matakuliah Pilihan\n"
+        "<div align=\"center\">\n\nPilihan 1\n\n</div>\n"
+        "| 1 | IF21P1501 | Algoritma Optimasi | 3 |"
+    )
+    section_two = (
+        "<div align=\"center\">\n\nPilihan 2\n\n</div>\n"
+        "| 1 | IF21P2603 | Big Data | 3 |\n"
+        "| 2 | IF21P2604 | Sistem Informasi Enterprise | 3 |"
+    )
+    full_text = section_one + "\n\n" + section_two
+    document = DocumentUpload(
+        document_id="bc-doc",
+        filename="panduan.pdf",
+        file_path="panduan.pdf",
+        file_size=1,
+        mime_type="application/pdf",
+        extracted_text=full_text,
+    )
+
+    await DocumentIndexingService(vector_store=store).index_document(document)
+    points = [
+        point for call in store.client.upsert.call_args_list for point in call.kwargs["points"]
+    ]
+    target_idx = next(
+        i for i, point in enumerate(points) if "Big Data" in point.payload["text"]
+    )
+    target_payload = points[target_idx].payload
+
+    start_char = target_payload["start_char"]
+    end_char = target_payload["end_char"]
+    assert target_payload["text"] == full_text[start_char:end_char]
+    assert "II.4. Program Studi Teknik Informatika" in (target_payload.get("breadcrumb") or "")
+    assert "Matakuliah Pilihan" in (target_payload.get("breadcrumb") or "")
+    assert "II.4. Program Studi Teknik Informatika" in embedded_inputs[target_idx]

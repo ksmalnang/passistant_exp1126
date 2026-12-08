@@ -266,28 +266,47 @@ class GraphStore:
                 for row in result:
                     found[row["entity_id"]] = {**dict(row), "source": "chunk"}
             if query_linking and query:
+                normalized_query = " ".join(re.findall(r"[a-z0-9]+", query.lower()))
                 result = session.run(
                     """
                     MATCH (e:Entity)
                     WHERE size(e.normalized_name) >= 4
-                      AND toLower($query_text) CONTAINS e.normalized_name
+                      AND (
+                        $query_text CONTAINS e.normalized_name
+                        OR ANY(
+                          alias IN coalesce(e.aliases, [])
+                          WHERE size(alias) >= 4 AND $query_text CONTAINS toLower(alias)
+                        )
+                      )
                     OPTIONAL MATCH (e)<-[:MENTIONS]-(other:Chunk)
                     WITH e, count(other) AS df
                     WHERE df <= $max_frequency
                     RETURN e.entity_id AS entity_id, e.name AS name,
-                           e.entity_type AS entity_type, e.normalized_name AS normalized_name, df
+                           e.entity_type AS entity_type, e.normalized_name AS normalized_name,
+                           e.aliases AS aliases, df
                     ORDER BY df ASC
                     LIMIT $limit
                     """,
-                    query_text=query.lower(),
+                    query_text=normalized_query,
                     max_frequency=max_frequency,
                     limit=max_entities * 3,
                     timeout=self.timeout_seconds,
                 )
                 for row in result:
-                    name = row.get("normalized_name", "")
-                    if name and not re.search(
-                        rf"(?<![a-z0-9]){re.escape(name)}(?![a-z0-9])", query.lower()
+                    candidates = [
+                        row.get("normalized_name") or "",
+                        *[
+                            " ".join(re.findall(r"[a-z0-9]+", str(alias).lower()))
+                            for alias in (row.get("aliases") or [])
+                        ],
+                    ]
+                    if not any(
+                        len(candidate) >= 4
+                        and re.search(
+                            rf"(?<![a-z0-9]){re.escape(candidate)}(?![a-z0-9])",
+                            normalized_query,
+                        )
+                        for candidate in candidates
                     ):
                         continue
                     found[row["entity_id"]] = {**dict(row), "source": "query"}

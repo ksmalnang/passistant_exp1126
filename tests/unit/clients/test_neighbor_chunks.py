@@ -211,12 +211,10 @@ async def test_unit_contiguous_windows_keep_reading_order_per_span_and_avoid_dou
     assert "a excerpt 3" in context_lines[4]
 
 
-@pytest.mark.parametrize("strategy", ["similarity", "rrf"])
-async def test_unit_retrieval_does_not_expand_other_strategies(
+async def test_unit_retrieval_does_not_expand_similarity_strategy(
     store: VectorStoreTools,
-    strategy: str,
 ) -> None:
-    store.retrieval_strategy = strategy
+    store.retrieval_strategy = "similarity"
     node = RetrievalNode(retriever=store, llm_provider=lambda: None)
     node.top_k = 1
     node.max_query_variants = 1
@@ -230,3 +228,98 @@ async def test_unit_retrieval_does_not_expand_other_strategies(
     assert "error" not in update
     assert len(update["retrieved_chunks"]) == 1
     assert "origin" not in update["retrieved_chunks"][0]
+
+
+@pytest.mark.parametrize("token_budget", [8192, 4, 1])
+async def test_unit_retrieval_expands_neighbors_and_respects_budget_for_rrf(
+    store: VectorStoreTools,
+    monkeypatch: pytest.MonkeyPatch,
+    token_budget: int,
+) -> None:
+    store.retrieval_strategy = "rrf"
+    monkeypatch.setattr(get_settings(), "RETRIEVAL_CONTEXT_TOKEN_BUDGET", token_budget)
+    monkeypatch.setattr(
+        store,
+        "_search_one",
+        AsyncMock(
+            return_value=[
+                {
+                    "chunk_id": "a:chunk:1",
+                    "document_id": "a",
+                    "chunk_index": 1,
+                    "text": "a excerpt 1",
+                    "filename": "a.pdf",
+                    "score": 0.032,
+                    "final_score": 0.032,
+                    "rrf_score": 0.032,
+                }
+            ]
+        ),
+    )
+    node = RetrievalNode(retriever=store, llm_provider=lambda: None)
+    node.top_k = 1
+    node.max_query_variants = 1
+
+    update = await node.run(
+        AgentState(
+            current_intent="query_document", requires_retrieval=True, retrieval_query="a excerpt 1"
+        )
+    )
+
+    assert "error" not in update
+    if token_budget == 8192:
+        assert [c["chunk_id"] for c in update["retrieved_chunks"]] == [
+            "a:chunk:0",
+            "a:chunk:1",
+            "a:chunk:2",
+        ]
+        assert update["retrieved_chunks"][0]["origin"] == "neighbor"
+        assert update["retrieved_chunks"][1]["seed_rank"] == 1
+        assert update["retrieved_chunks"][2]["origin"] == "neighbor"
+    elif token_budget == 4:
+        assert [c["chunk_id"] for c in update["retrieved_chunks"]] == ["a:chunk:1"]
+        assert update["retrieved_chunks"][0]["seed_rank"] == 1
+    else:
+        assert update["retrieved_chunks"] == []
+        assert update["response_confidence"] == 0.0
+        assert update["retrieval_warning"] is not None
+
+
+async def test_unit_reranker_and_context_include_section_breadcrumb_when_present(
+    store: VectorStoreTools,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.services.response_generation import CitationBuilder, ResponseContextBuilder
+
+    store.client.set_payload(
+        "neighbors",
+        payload={"breadcrumb": "BAB IV > 4.2 Kurikulum > Pilihan 2"},
+        points=[1],
+    )
+    seen_documents: list[str] = []
+    reranker = Mock()
+
+    def fake_rerank(*, query: str, documents: list[str]) -> list[float]:
+        seen_documents.extend(documents)
+        return [
+            0.95 if doc.startswith("[BAB IV > 4.2 Kurikulum > Pilihan 2]\n") else -0.5
+            for doc in documents
+        ]
+
+    reranker.rerank.side_effect = fake_rerank
+    monkeypatch.setattr("src.utils.vector_store.tools.get_reranker", lambda: reranker)
+
+    candidates = (await store.search_many(["pilihan 2"], top_k=8, rerank=False))[0]
+    ranked = await store.rank_candidates("Apa saja yang ada di Pilihan 2?", candidates)
+    assert len(ranked) == 1
+    assert ranked[0]["chunk_id"] == "a:chunk:1"
+    assert ranked[0]["text"] == "a excerpt 1"
+    assert ranked[0]["breadcrumb"] == "BAB IV > 4.2 Kurikulum > Pilihan 2"
+    assert "[BAB IV > 4.2 Kurikulum > Pilihan 2]\na excerpt 1" in seen_documents
+    assert "a excerpt 0" in seen_documents
+
+    cited = CitationBuilder(limit=1).with_citation_ids(ranked)
+    context_lines = ResponseContextBuilder(top_k=1)._build_retrieval_context(cited)
+    assert context_lines[1].startswith("[1] a.pdf")
+    assert ":: BAB IV > 4.2 Kurikulum > Pilihan 2 (" in context_lines[1]
+

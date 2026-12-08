@@ -762,3 +762,158 @@ async def test_unit_retrieval_stores_resolved_query_and_scope() -> None:
 
     assert update["resolved_query"] == "syarat cuti akademik"
     assert update["retrieval_scope"] == "all"
+
+
+async def test_unit_retrieval_corroborated_declarative_hits_avoid_false_warning() -> None:
+    """Tight margins between two on-topic declarative chunks should not trigger a warning."""
+
+    class _RerankerStub(_RecordingRetriever):
+        retrieval_strategy = "reranker"
+
+    node = RetrievalNode(
+        retriever=_RerankerStub(),
+        llm_provider=lambda: None,
+        graph_expander=None,
+    )
+    node.graph_expander = None
+
+    confidence, warning = node._score_retrieval_confidence(
+        query="visi dan misi teknik informatika",
+        results=[
+            {
+                "chunk_id": "kurikulum:9",
+                "text": "Visi dan Misi Program Studi Teknik Informatika: unggul multiplatform.",
+                "score": 0.26,
+                "reranker_score": 0.26,
+            },
+            {
+                "chunk_id": "panduan:37",
+                "text": "VISI dan MISI Teknik Informatika dijiwai nilai Islam dan Sunda.",
+                "score": 0.25,
+                "reranker_score": 0.25,
+            },
+            {
+                "chunk_id": "kemahasiswaan:1",
+                "text": "Daftar isi bab identitas dan organisasi kemahasiswaan.",
+                "score": 0.12,
+                "reranker_score": 0.12,
+            },
+        ],
+    )
+
+    assert confidence >= 0.25
+    assert warning is None
+
+
+def test_unit_retrieval_confidence_counts_section_breadcrumb_overlap() -> None:
+    """Topic terms carried in a section breadcrumb contribute to query overlap scoring."""
+
+    class _RrfStub(_RecordingRetriever):
+        retrieval_strategy = "rrf"
+
+    node = RetrievalNode(
+        retriever=_RrfStub(),
+        llm_provider=lambda: None,
+        graph_expander=None,
+    )
+    node.graph_expander = None
+
+    confidence, warning = node._score_retrieval_confidence(
+        query="tahap pendaftaran pembayaran dpp perwalian",
+        results=[
+            {
+                "chunk_id": "panduan:111",
+                "breadcrumb": (
+                    "IV. ALUR PROSES STUDI > IV.1. Registrasi dan Perwalian > "
+                    "IV.1.1. Tahap Pendaftaran dan Pembayaran DPP"
+                ),
+                "text": (
+                    "Kegiatan ini dapat dilakukan setelah memenuhi kewajiban "
+                    "administrasi uang kuliah tahun akademik berjalan."
+                ),
+                "score": 0.032,
+                "rrf_score": 0.032,
+            },
+            {
+                "chunk_id": "panduan:12",
+                "text": "Kalender akademik ditetapkan setiap awal semester.",
+                "score": 0.016,
+                "rrf_score": 0.016,
+            },
+        ],
+    )
+
+    assert confidence >= 0.45
+    assert warning is None
+
+
+async def test_unit_retrieval_does_not_carry_evidence_when_switching_to_visi_misi() -> None:
+    """Switching to visi dan misi does not pin unrelated prior-turn evidence."""
+    retriever = _RankedRetriever(count=2)
+    node = RetrievalNode(
+        retriever=retriever,
+        llm_provider=lambda: _RewriteLLM("visi dan misi teknik informatika"),
+    )
+    node.top_k = 4
+    state = _document_state("kalau visi dan misinya?")
+    state.conversation_evidence = [
+        {"chunk_id": "old-1", "text": "aturan cuti akademik", "final_score": 0.8}
+    ]
+
+    update = await node.run(state)
+
+    assert all("carried_forward" not in chunk for chunk in update["retrieved_chunks"])
+
+
+def test_unit_structural_numeral_normalization_covers_academic_labels() -> None:
+    """Arabic and Roman numerals normalize across structural labels, not just semester."""
+    node, _, _ = _node("unused")
+
+    assert node._expand_query("daftar mata kuliah Pilihan 2") == "daftar mata kuliah Pilihan II"
+    assert node._expand_query("daftar mata kuliah Pilihan II") == "daftar mata kuliah Pilihan 2"
+    assert node._expand_query("evaluasi tahap 1 bab 2") == "evaluasi tahap I bab II"
+
+
+async def test_unit_drill_down_follow_up_strips_semester_and_skips_pinning() -> None:
+    """Drilling into a table placeholder drops inherited semester noise and old table pinning."""
+    searched_queries: list[list[str]] = []
+
+    class _DrillDownRetriever(_RankedRetriever):
+        async def search_many(
+            self,
+            queries: list[str],
+            document_type: Any = None,
+            top_k: int = 5,
+            score_threshold: float = 0.2,
+        ) -> list[list[dict]]:
+            searched_queries.append(list(queries))
+            return await super().search_many(queries, document_type, top_k, score_threshold)
+
+    node = RetrievalNode(
+        retriever=_DrillDownRetriever(count=2),
+        llm_provider=lambda: _RewriteLLM(
+            "Daftar mata kuliah Pilihan 2 Semester 6 Teknik Informatika"
+        ),
+        follow_up_classifier=_FollowUpDecision(None),
+    )
+    state = _document_state("apa saja yang ada di pilihan 2")
+    state.resolved_query = "daftar mata kuliah Semester 6 Teknik Informatika"
+    state.messages = [
+        HumanMessage(content="apa aja matakuliah semester 6"),
+        AIMessage(content="11. IF21P0XXX - Pilihan 2 (3 SKS)"),
+        HumanMessage(content="apa saja yang ada di pilihan 2"),
+    ]
+    state.conversation_evidence = [
+        {
+            "chunk_id": "sem6-table",
+            "filename": "Kurikulum.pdf",
+            "text": "| 11 | IF21P0XXX | Pilihan 2 | 3 |",
+            "final_score": 0.9,
+        }
+    ]
+
+    update = await node.run(state)
+
+    assert all("carried_forward" not in chunk for chunk in update["retrieved_chunks"])
+    flat = searched_queries[0]
+    assert any("Pilihan II" in q and "Semester" not in q for q in flat), flat

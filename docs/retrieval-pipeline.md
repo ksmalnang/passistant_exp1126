@@ -18,9 +18,9 @@ flowchart TD
 
     subgraph QP_SUB["Query Processing"]
         direction LR
-        LLM_R["LLM Rewrite"]
+        LLM_R["LLM Rewrite (Refinement vs Drill-Down)"]
         SYN["Synonym Expand"]
-        SEM["Semester Normalize"]
+        SEM["Structural Numeral Normalize"]
     end
 
     subgraph PS_SUB["Parallel Hybrid Search"]
@@ -43,12 +43,19 @@ For `query_document` intent, up to 3 query variants are generated:
 | Rewritten | LLM compression | "syarat perwalian pembayaran DPP" |
 | Expanded | Synonym + normalization | "syarat perwalian pembayaran DPP" (with semester normalization) |
 
-### Semester Numeral Normalization
+### Follow-Up Rewrite: Constraint Refinement vs Entity Drill-Down
 
-Documents use Roman numerals ("Semester V") while users often type Arabic ("semester 5"). The query expander converts between formats:
+Multi-turn follow-up queries are classified into two distinct modes:
 
-- "semester 5" → "semester V" (for matching document headings)
-- "semester V" → "semester 5" (for matching informal text)
+- **Constraint refinement** (e.g., `"Kalau yang praktikum saja?"`, `"Berapa batas SKS-nya?"`): keeps active scope constraints from the previous turn (such as program or semester).
+- **Entity drill-down** (e.g., `"Apa saja yang ada di Pilihan 2?"`, `"Isi Pasal 19 apa?"`, `"Jelaskan CPL03"`): targets the standalone definition or member list of a group, code, clause, or section mentioned in the previous answer. Over-constrained inherited `Semester X` clauses are omitted when the user did not repeat `"semester"`, and previous-turn summary-table chunks are not pinned via `carry_follow_up`.
+
+### Structural Numeral Normalization
+
+Documents mix Roman numerals (`"Semester V"`, `"Kelompok Pilihan II"`, `"Evaluasi Tahap I"`, `"Bab IV"`) with Arabic numerals (`"Semester 5"`, `"Pilihan 2"`). The query expander normalizes `1..10` ↔ `I..X` bidirectionally across academic structural labels (`semester`, `pilihan`, `tahap`, `bab`, `bagian`, `kelompok`, `studio`, `tingkat`):
+
+- `"semester 5"` → `"semester V"` / `"pilihan 2"` → `"pilihan II"`
+- `"semester V"` → `"semester 5"` / `"pilihan II"` → `"pilihan 2"`
 
 ### Synonym Expansion
 
@@ -124,6 +131,7 @@ Each chunk carries:
 - `document_id`, `filename`, `doc_title`, `document_type`
 - `chunk_type` — `"chunk"`
 - `chunk_index` — zero-based position in the document
+- `breadcrumb` — optional active Markdown/HTML section heading hierarchy (`"BAB IV > 4.2 Kurikulum > Pilihan 2"`) computed from document offsets without mutating `text`
 - `start_char`, `end_char` — exact half-open source offsets
 - `token_count`, `chunk_encoding`, `chunk_size_tokens`, `chunk_overlap_tokens`
 - `source_locations` — list of `{"page": N}` objects (1-based page numbers
@@ -152,6 +160,10 @@ through the existing synchronization path.
 Chunks are embedded in batches (32 at a time by default) using the
 configured embedding model. When hybrid retrieval (`rrf` or `reranker`)
 is active, a BM25 sparse vector is also generated for each chunk.
+When a chunk has an active section `breadcrumb`, the breadcrumb is prepended
+to the dense embedding input, BM25 sparse input, cross-encoder reranker input
+(`[breadcrumb]\ntext`), and generator citation header (`:: breadcrumb`), while
+`payload["text"]` preserves the exact slice of the source document.
 All vectors and metadata are upserted into Qdrant as individual points.
 
 ### Cache Invalidation
@@ -183,6 +195,7 @@ can appear as source context. The chunk text and pages must still match.
 - Fused with Reciprocal Rank Fusion (k=60)
 - No absolute score threshold (relative filtering at 50% of top score)
 - BM25 uses `Qdrant/bm25` model with stemmer enabled
+- Final top-k seeds are packed within `RETRIEVAL_CONTEXT_TOKEN_BUDGET`, scored by the Confidence Gate, expanded with `±1` document neighbors within the remaining budget, and ordered into contiguous reading windows
 
 ### Reranker (`RETRIEVAL_STRATEGY=reranker`)
 
@@ -214,7 +227,7 @@ A custom 5-component model evaluates the final retrieved context to assign a con
 
 | Parameter | Default | Description |
 |-----------|---------|-------------|
-| `RETRIEVAL_TOP_K` | 5 | Maximum seed chunks; reranker mode also adds their ±1 document neighbors |
+| `RETRIEVAL_TOP_K` | 5 | Maximum seed chunks; `rrf` and `reranker` modes also add their ±1 document neighbors |
 | `RETRIEVAL_STRATEGY` | similarity (code) / reranker | Ranking strategy |
 | `RETRIEVAL_MAX_QUERY_VARIANTS` | 3 | Maximum query variants searched per turn |
 | `RERANKER_CANDIDATE_MULTIPLIER` | 6 | First-stage overfetch ratio for standalone ranked searches |

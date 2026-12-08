@@ -214,3 +214,41 @@ async def test_unit_006_sks_policy_phrasing_routes_to_query_document() -> None:
     assert result["current_intent"] == "query_document"
     assert result["requires_retrieval"] is True
     assert decision.calls == 0
+
+
+async def test_unit_006_visi_and_misi_phrasing_routes_to_query_document() -> None:
+    """Vision/mission questions hit the keyword fast-path without catching substrings."""
+    provider = FakeLLMProvider(response="general_chat")
+    decision = FakeDecisionClient(choice="general_chat", confidence=0.9)
+    classifier = IntentClassifier(llm_provider=provider, decision_client=decision)
+
+    for query in (
+        "Apa visi dan misi Teknik Informatika?",
+        "visi dan misi",
+        "Apa visi Universitas Pasundan?",
+        "Apa misi Fakultas Teknik?",
+    ):
+        result = await classifier.classify(query)
+        assert result["current_intent"] == "query_document", query
+        assert result["requires_retrieval"] is True, query
+    assert decision.calls == 0
+
+    for casual in ("permisi kak", "nonton televisi"):
+        result = await classifier.classify(casual)
+        assert result["current_intent"] == "general_chat", casual
+    assert decision.calls == 2
+
+
+async def test_unit_006_unspaced_matakuliah_and_drilldown_guidance() -> None:
+    """Unspaced 'matakuliah' fast-paths, and router prompts cover table/term drill-downs."""
+    from src.utils.nodes.prompts import ROUTER_INTENT_PROMPT
+
+    provider = FakeLLMProvider(response="general_chat")
+    decision = FakeDecisionClient(choice="general_chat", confidence=0.9)
+    classifier = IntentClassifier(llm_provider=provider, decision_client=decision)
+
+    result = await classifier.classify("daftar matakuliah yang tersedia apa aja?")
+    assert result["current_intent"] == "query_document"
+    assert decision.calls == 0
+    assert "table" in INTENT_LABELS["query_document"].lower()
+    assert "Pilihan 2" in ROUTER_INTENT_PROMPT

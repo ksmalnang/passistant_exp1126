@@ -69,3 +69,46 @@ def test_merge_extraction_deduplicates_entities_and_edges() -> None:
     assert entities[0]["aliases"] == ["cuti akademik", "izin cuti"]
     assert entities[0]["confidence"] == 0.9
     assert len(relationships) == 1
+
+
+def test_elective_group_normalizes_numerals_and_avoids_compulsory_pollution() -> None:
+    compulsory_chunk = {
+        "chunk_id": "sem6",
+        "text": (
+            "| 1 | IF21W0601 | Pemrograman Game | 2 |\n"
+            "| 11 | IF21P0XXX | Pilihan 2 | 3 |"
+        ),
+    }
+    _, comp_rels = extract_deterministic(compulsory_chunk)
+    assert (
+        "course:IF21W0601",
+        "PART_OF",
+        "electivegroup:pilihan-2",
+    ) not in {(r["source"], r["type"], r["target"]) for r in comp_rels}
+
+    roman_elective_chunk = {
+        "chunk_id": "pil2-roman",
+        "text": (
+            "## Kelompok Pilihan II\n"
+            "| Kode | Nama Mata Kuliah |\n"
+            "| IF21P2603 | Big Data |"
+        ),
+    }
+    entities, rels = extract_deterministic(roman_elective_chunk)
+    groups = [e for e in entities if e["entity_type"] == "ElectiveGroup"]
+    assert [g["entity_id"] for g in groups] == ["electivegroup:pilihan-2"]
+    assert "Pilihan II" in groups[0]["aliases"]
+    rel_set = {(r["source"], r["type"], r["target"]) for r in rels}
+    assert ("course:IF21P2603", "PART_OF", "electivegroup:pilihan-2") in rel_set
+    assert ("course:IF21P2603", "OFFERED_IN", "semester:semester-6") in rel_set
+
+    wadek_elective_chunk = {
+        "chunk_id": "pil2-wadek",
+        "text": "| 2 | IF2120602 | Big Data | MKPBK | 3 |",
+    }
+    w_entities, w_rels = extract_deterministic(wadek_elective_chunk)
+    w_courses = [e for e in w_entities if e["entity_type"] == "Course"]
+    assert len(w_courses) == 1
+    w_rel_set = {(r["source"], r["type"], r["target"]) for r in w_rels}
+    assert (w_courses[0]["entity_id"], "PART_OF", "electivegroup:pilihan-2") in w_rel_set
+    assert (w_courses[0]["entity_id"], "OFFERED_IN", "semester:semester-6") in w_rel_set

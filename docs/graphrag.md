@@ -80,7 +80,10 @@ Entities:
 |---|---|
 | Course | Keamanan Informasi (IF21W0803) |
 | Program | Teknik Informatika |
-| Semester | Semester VIII |
+| Semester | Semester 8 (alias: Semester VIII) |
+| ElectiveGroup | Pilihan 2 (alias: Pilihan II) |
+| GraduateLearningOutcome | CPL03 |
+| AcademicPathway | Peminatan Rekayasa Teknologi Informasi |
 | Regulation | Cuti Akademik |
 | Requirement | Biaya administrasi cuti 5% dari DPP satu tahun |
 | Deadline | 1 Juli - 30 September |
@@ -105,9 +108,13 @@ merged.
 
 Two layers:
 
-1. **Deterministic** (`src/graph/extraction.py`): course codes (`IF21Wxxxx` /
-   `IF21Pxxxx`), course titles and SKS from table rows, semester from the course
-   code, and program mentions. This layer is idempotent and has no LLM cost.
+1. **Deterministic** (`src/graph/extraction.py`): course codes (`IF21Wxxxx`,
+   `IF21Pxxxx`, and handbook codes `IF21[0-4]0[1-8]xx`), course titles and SKS
+   from table rows, canonical Arabic-numeral `Semester` and `ElectiveGroup`
+   entities (storing Roman-numeral forms in `aliases`), code-derived
+   `Course -[:PART_OF]-> ElectiveGroup` memberships without blind chunk
+   co-occurrence linking, `CPLxx` outcomes, academic pathways, and program
+   mentions. This layer is idempotent and has no LLM cost.
 2. **LLM policy extraction** (optional, cached): regulation, requirement,
    deadline, evaluation, scholarship, organization, and role entities plus typed
    relationships. The extractor treats the chunk as data, requires an exact
@@ -146,7 +153,8 @@ password. Other retrieval strategies log a warning and use their Qdrant path.
 1. Takes the top `GRAPH_RAG_SEED_CHUNKS` first-stage candidate ids (default 3)
    and finds their entities (bounded by
    `GRAPH_RAG_MAX_ENTITY_FREQUENCY` to skip generic entities).
-2. Prefers entities named in the query when any are found.
+2. Prefers entities named in the query (matching canonical `name`,
+   `normalized_name`, or word-bounded `aliases`) when any are found.
 3. Traverses at most `GRAPH_RAG_MAX_HOPS` typed relationships in both directions.
 4. Proposes at most `GRAPH_RAG_MAX_EXTRA_CHUNKS` extra chunk ids (default 4),
    excluding every existing Qdrant candidate.

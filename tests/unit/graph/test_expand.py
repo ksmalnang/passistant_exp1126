@@ -121,3 +121,55 @@ def test_routing_skips_simple_lookup_in_multi_hop_mode() -> None:
 
     assert results == seeds
     assert trace["skipped"] == "routing"
+
+
+def test_store_seed_entities_matches_aliases_with_word_boundaries() -> None:
+    from unittest.mock import MagicMock
+
+    from src.graph.store import GraphStore
+
+    rows = [
+        {
+            "entity_id": "elective_group:pilihan_2",
+            "name": "Pilihan 2",
+            "entity_type": "ElectiveGroup",
+            "normalized_name": "pilihan 2",
+            "aliases": ["Pilihan II"],
+            "df": 3,
+        },
+        {
+            "entity_id": "elective_group:pilihan_3",
+            "name": "Pilihan 3",
+            "entity_type": "ElectiveGroup",
+            "normalized_name": "pilihan 3",
+            "aliases": ["Pilihan III"],
+            "df": 3,
+        },
+    ]
+    session = MagicMock()
+    session.__enter__.return_value = session
+    session.run.return_value = rows
+    driver = MagicMock()
+    driver.session.return_value = session
+
+    store = object.__new__(GraphStore)
+    store._driver = driver
+    store.database = "neo4j"
+    store.timeout_seconds = 5.0
+
+    matched_roman = store.seed_entities(
+        seed_chunk_ids=[],
+        query="Apa saja mata kuliah di Kelompok Pilihan-II?",
+        max_entities=5,
+        max_frequency=40,
+    )
+    assert [item["entity_id"] for item in matched_roman] == ["elective_group:pilihan_2"]
+
+    matched_three = store.seed_entities(
+        seed_chunk_ids=[],
+        query="Apa saja mata kuliah di Pilihan III?",
+        max_entities=5,
+        max_frequency=40,
+    )
+    assert [item["entity_id"] for item in matched_three] == ["elective_group:pilihan_3"]
+

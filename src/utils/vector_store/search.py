@@ -22,7 +22,7 @@ class SearchOperations:
 
     _RRF_RELATIVE_KEEP_RATIO = 0.5
     _RERANKER_FINAL_SCORE_THRESHOLD = 0.0
-    _SEARCH_RESULT_SCHEMA_VERSION = "chunk-index-v3"
+    _SEARCH_RESULT_SCHEMA_VERSION = "chunk-index-v4"
     client: QdrantClient
     cache: RedisCache
     retrieval_strategy: RetrievalStrategy
@@ -336,6 +336,7 @@ class SearchOperations:
                 "filename": payload.get("filename"),
                 "doc_title": payload.get("doc_title"),
                 "document_type": payload.get("document_type"),
+                "breadcrumb": payload.get("breadcrumb"),
                 "chunk_type": payload.get("chunk_type"),
                 "chunk_index": payload.get("chunk_index"),
                 "start_char": payload.get("start_char"),
@@ -438,7 +439,11 @@ class SearchOperations:
 
     def _build_reranker_document(self, result: dict[str, Any]) -> str:
         """Build the text payload passed to the cross-encoder reranker."""
-        return result.get("text", "")
+        text = result.get("text", "")
+        breadcrumb = result.get("breadcrumb")
+        if breadcrumb:
+            return f"[{breadcrumb}]\n{text}"
+        return text
 
     def _build_rerank_cache_key(self, query: str, documents: list[str]) -> str:
         """Key rerank scores by model, query, and exact candidate texts."""

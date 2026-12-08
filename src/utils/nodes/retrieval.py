@@ -63,10 +63,13 @@ class RetrievalNode:
         "aturan",
         "cuti",
         "beasiswa",
+        "visi misi",
+        "visi dan misi",
+        "profil lulusan",
     )
 
-    # --- Semester numeral normalisation ---
-    # Converts between Arabic ("5") and Roman ("V") semester numbers for lexical matching.
+    # --- Structural numeral normalisation ---
+    # Converts between Arabic ("5") and Roman ("V") numbers on structural academic labels.
     _ARABIC_TO_ROMAN: dict[str, str] = {
         "1": "I",
         "2": "II",
@@ -80,8 +83,28 @@ class RetrievalNode:
         "10": "X",
     }
     _ROMAN_TO_ARABIC: dict[str, str] = {v: k for k, v in _ARABIC_TO_ROMAN.items()}
-    _SEMESTER_ARABIC_PATTERN = re.compile(r"\b(semester)\s+(\d{1,2})\b", re.IGNORECASE)
-    _SEMESTER_ROMAN_PATTERN = re.compile(r"\b(semester)\s+([IVXL]+)\b", re.IGNORECASE)
+    _STRUCTURAL_LABELS = "semester|pilihan|tahap|bab|bagian|kelompok|studio|tingkat"
+    _STRUCTURAL_ARABIC_PATTERN = re.compile(
+        rf"\b({_STRUCTURAL_LABELS})\s+(\d{{1,2}})\b", re.IGNORECASE
+    )
+    _STRUCTURAL_ROMAN_PATTERN = re.compile(
+        rf"\b({_STRUCTURAL_LABELS})\s+([IVX]{{1,4}})\b", re.IGNORECASE
+    )
+    _DRILL_DOWN_ENTITY_PATTERN = re.compile(
+        r"\b(?:"
+        r"(?:kelompok\s+)?pilihan\s+(?:[ivx]{1,4}|\d{1,2})"
+        r"|(?:tahap|bab|pasal|bagian|studio|wajib\s+kk)\s+(?:[ivx]{1,4}|\d{1,2})"
+        r"|peminatan\s+[a-z0-9]{2,}"
+        r"|cpl\s*\d+"
+        r"|pl\s*\d+"
+        r"|[a-z]{2,3}\d{2}[wp0-9]\d{3,4}"
+        r")\b",
+        re.IGNORECASE,
+    )
+    _SEMESTER_CLAUSE_PATTERN = re.compile(
+        r"\b(?:di\s+|pada\s+|untuk\s+)?semester\s+(?:[ivxl]+|\d{1,2})\b",
+        re.IGNORECASE,
+    )
 
     # A rewrite only needs enough of a long pasted message to find its keywords.
     _REWRITE_INPUT_LIMIT = 500
@@ -228,7 +251,8 @@ class RetrievalNode:
                     ),
                 }
             merged_results: list[dict[str, Any]] = []
-            joint_ranking = self.vector_tools.retrieval_strategy == "reranker"
+            strategy = getattr(self.vector_tools, "retrieval_strategy", "similarity")
+            joint_ranking = strategy == "reranker"
             candidate_limit = self.top_k * self.candidate_multiplier
             search_options: dict[str, Any] = {"rerank": False} if joint_ranking else {}
             query_results_list = await self.vector_tools.search_many(
@@ -255,6 +279,7 @@ class RetrievalNode:
                 follow_up
                 and bool(previous_evidence)
                 and not self._looks_like_policy_scope(raw_query)
+                and not self._looks_like_drill_down(raw_query)
                 and not self._looks_personal_record(raw_query)
             )
             graph_trace: dict[str, Any] = {}
@@ -290,40 +315,15 @@ class RetrievalNode:
                 merged_results = await self.vector_tools.rank_candidates(
                     canonical_query, merged_results
                 )
-                seeds = merged_results[: self.top_k]
-                encoding = tiktoken.get_encoding(self.chunk_encoding)
-                remaining = self.context_token_budget
-                kept_seeds: list[dict[str, Any]] = []
-                kept_seed_ids: set[str] = set()
-                for rank, seed in enumerate(seeds, start=1):
-                    size = len(
-                        encoding.encode(str(seed.get("text") or ""), disallowed_special=())
-                    )
-                    if size <= remaining:
-                        kept_seeds.append({**seed, "seed_rank": rank})
-                        remaining -= size
-                        kept_seed_ids.add(str(seed["chunk_id"]))
-                confidence, warning = self._score_retrieval_confidence(
-                    query=canonical_query,
-                    results=kept_seeds,
+                merged_results, confidence, warning = await self._pack_seeds_and_neighbors(
+                    canonical_query, merged_results[: self.top_k]
                 )
-                if kept_seeds:
-                    expanded = await self.vector_tools.expand_neighbors(kept_seeds)
-                    packed = list(kept_seeds)
-                    for chunk in expanded:
-                        if chunk.get("origin") != "neighbor":
-                            continue
-                        if chunk.get("neighbor_of") not in kept_seed_ids:
-                            continue
-                        size = len(
-                            encoding.encode(str(chunk.get("text") or ""), disallowed_special=())
-                        )
-                        if size <= remaining:
-                            packed.append(chunk)
-                            remaining -= size
-                    merged_results = order_chunk_windows(packed)
-                else:
-                    merged_results = []
+            elif strategy == "rrf":
+                if carry_follow_up:
+                    merged_results = self._pin_previous_evidence(merged_results, previous_evidence)
+                merged_results, confidence, warning = await self._pack_seeds_and_neighbors(
+                    canonical_query, merged_results[: self.top_k]
+                )
             else:
                 if carry_follow_up:
                     merged_results = self._pin_previous_evidence(merged_results, previous_evidence)
@@ -367,6 +367,10 @@ class RetrievalNode:
         """Detect an explicit policy or administrative topic."""
         lowered = query.lower()
         return any(term in lowered for term in self._POLICY_SCOPE_TERMS)
+
+    def _looks_like_drill_down(self, query: str) -> bool:
+        """Detect a query targeting a named sub-group, section, or curriculum code."""
+        return bool(self._DRILL_DOWN_ENTITY_PATTERN.search(query))
 
     def _looks_personal_record(self, query: str) -> bool:
         """Detect wording that explicitly asks for the user's own record data."""
@@ -441,13 +445,22 @@ class RetrievalNode:
         has_prior_context: bool = True,
     ) -> bool:
         """Ask Jev whether the message needs the previous conversation when prior turns exist."""
+        def _heuristic() -> bool:
+            if self._looks_referential(query):
+                return True
+            return (
+                has_prior_context
+                and self._looks_like_drill_down(query)
+                and len(query.split()) <= self._FOLLOW_UP_MAX_WORDS
+            )
+
         if not has_prior_context or self._follow_up_classifier is None:
-            return self._looks_referential(query)
+            return _heuristic()
         verdict = await self._follow_up_classifier.needs_previous_context(
             query, history, session_id=session_id
         )
         if verdict is None:
-            return self._looks_referential(query)
+            return _heuristic()
         return verdict
 
     async def _build_queries(
@@ -468,6 +481,14 @@ class RetrievalNode:
             history = f"Previous resolved query: {state.resolved_query}\n\n{history}"
         rewritten = await self._rewrite_query(original, history)
         canonical = rewritten or original
+        if (
+            follow_up
+            and self._looks_like_drill_down(original)
+            and "semester" not in original.lower()
+        ):
+            stripped = " ".join(self._SEMESTER_CLAUSE_PATTERN.sub(" ", canonical).split())
+            if stripped:
+                canonical = stripped
 
         if follow_up:
             queries = [canonical]
@@ -514,30 +535,26 @@ class RetrievalNode:
         for source, target in expansions.items():
             if source in lowered and target not in lowered:
                 parts.append(target)
-        # Normalize semester numerals (arabic ↔ roman) for lexical matching
-        normalized = self._normalize_semester_numerals(" ".join(parts))
+        normalized = self._normalize_structural_numerals(" ".join(parts))
         if normalized and normalized.lower() != " ".join(parts).lower():
             return normalized
         return " ".join(part for part in parts if part).strip()
 
-    def _normalize_semester_numerals(self, query: str) -> str:
-        """Replace 'semester 5' with 'semester V' (and vice versa) for retrieval."""
-        # Arabic → Roman (e.g. "semester 5" → "semester V")
-        match = self._SEMESTER_ARABIC_PATTERN.search(query)
-        if match:
-            arabic = match.group(2)
-            roman = self._ARABIC_TO_ROMAN.get(arabic)
-            if roman:
-                return self._SEMESTER_ARABIC_PATTERN.sub(rf"\1 {roman}", query)
-
-        # Roman → Arabic (e.g. "semester V" → "semester 5")
-        match = self._SEMESTER_ROMAN_PATTERN.search(query)
-        if match:
-            roman = match.group(2).upper()
-            arabic = self._ROMAN_TO_ARABIC.get(roman)
-            if arabic:
-                return self._SEMESTER_ROMAN_PATTERN.sub(rf"\1 {arabic}", query)
-
+    def _normalize_structural_numerals(self, query: str) -> str:
+        """Convert structural Arabic numerals ('Pilihan 2') <-> Roman ('Pilihan II')."""
+        if self._STRUCTURAL_ARABIC_PATTERN.search(query):
+            return self._STRUCTURAL_ARABIC_PATTERN.sub(
+                lambda m: f"{m.group(1)} {self._ARABIC_TO_ROMAN.get(m.group(2), m.group(2))}",
+                query,
+            )
+        if self._STRUCTURAL_ROMAN_PATTERN.search(query):
+            return self._STRUCTURAL_ROMAN_PATTERN.sub(
+                lambda m: (
+                    f"{m.group(1)} "
+                    f"{self._ROMAN_TO_ARABIC.get(m.group(2).upper(), m.group(2))}"
+                ),
+                query,
+            )
         return query
 
     def _merge_results(
@@ -605,6 +622,38 @@ class RetrievalNode:
             reverse=True,
         )
 
+    async def _pack_seeds_and_neighbors(
+        self,
+        query: str,
+        seeds: list[dict[str, Any]],
+    ) -> tuple[list[dict[str, Any]], float, str | None]:
+        encoding = tiktoken.get_encoding(self.chunk_encoding)
+        remaining = self.context_token_budget
+        kept_seeds: list[dict[str, Any]] = []
+        kept_seed_ids: set[str] = set()
+        for rank, seed in enumerate(seeds, start=1):
+            size = len(encoding.encode(str(seed.get("text") or ""), disallowed_special=()))
+            if size <= remaining:
+                kept_seeds.append({**seed, "seed_rank": rank})
+                remaining -= size
+                kept_seed_ids.add(str(seed["chunk_id"]))
+        confidence, warning = self._score_retrieval_confidence(
+            query=query,
+            results=kept_seeds,
+        )
+        if not kept_seeds:
+            return [], confidence, warning
+        expanded = await self.vector_tools.expand_neighbors(kept_seeds)
+        packed = list(kept_seeds)
+        for chunk in expanded:
+            if chunk.get("origin") != "neighbor" or chunk.get("neighbor_of") not in kept_seed_ids:
+                continue
+            size = len(encoding.encode(str(chunk.get("text") or ""), disallowed_special=()))
+            if size <= remaining:
+                packed.append(chunk)
+                remaining -= size
+        return order_chunk_windows(packed), confidence, warning
+
     def _extract_query_terms(self, query: str) -> set[str]:
         tokens = self._WORD_PATTERN.findall(query.lower())
         meaningful = {
@@ -634,7 +683,8 @@ class RetrievalNode:
         strategy = getattr(self.vector_tools, "retrieval_strategy", "similarity")
         min_overlap = 0.30 if len(query_terms) > 1 else 1.0
         for result in results[:5]:
-            evidence_words = set(self._WORD_PATTERN.findall(str(result.get("text") or "").lower()))
+            evidence_text = f"{result.get('breadcrumb') or ''} {result.get('text') or ''}".lower()
+            evidence_words = set(self._WORD_PATTERN.findall(evidence_text))
             overlap_terms = sorted(term for term in query_terms if term in evidence_words)
             overlap_ratio = len(overlap_terms) / max(1, len(query_terms))
             explicit_policy_support = self._result_has_explicit_policy_rule(result)
@@ -655,6 +705,11 @@ class RetrievalNode:
             else max(top_score - 0.05, 0.0)
         )
         top_overlap_ratio = float(scored_results[0].get("query_overlap_ratio") or 0.0)
+        second_overlap_ratio = (
+            float(scored_results[1].get("query_overlap_ratio") or 0.0)
+            if len(scored_results) > 1
+            else 0.0
+        )
         score_component = self._score_component(top_score, second_score, strategy)
         margin_component = self._margin_component(top_score, second_score, strategy)
         overlap_component = min(overlap_hits / max(1, min(len(scored_results), 3)), 1.0)
@@ -683,8 +738,10 @@ class RetrievalNode:
             or self._has_clear_topical_match(
                 confidence=confidence,
                 top_score=top_score,
+                second_score=second_score,
                 margin_component=margin_component,
                 top_overlap_ratio=top_overlap_ratio,
+                second_overlap_ratio=second_overlap_ratio,
                 strategy=strategy,
             )
             or self._should_trust_explicit_policy_support(
@@ -765,17 +822,24 @@ class RetrievalNode:
         self,
         confidence: float,
         top_score: float,
+        second_score: float,
         margin_component: float,
         top_overlap_ratio: float,
+        second_overlap_ratio: float,
         strategy: str,
     ) -> bool:
         """Allow near-threshold but clearly topical matches to avoid unnecessary fallback warnings."""
         if confidence < 0.25 or top_overlap_ratio < 0.40:
             return False
+        corroborated = top_overlap_ratio >= 0.50 and second_overlap_ratio >= 0.50
         if strategy == "rrf":
-            return top_score > 0.0 and margin_component >= 0.20
+            return top_score > 0.0 and (
+                margin_component >= 0.20 or (corroborated and second_score > 0.0)
+            )
         if strategy == "reranker":
-            return top_score >= 0.20 and margin_component >= 0.30
+            return top_score >= 0.20 and (
+                margin_component >= 0.30 or (corroborated and second_score >= 0.20)
+            )
         return top_score >= 0.35
 
     def _result_key(self, result: dict[str, Any]) -> str:

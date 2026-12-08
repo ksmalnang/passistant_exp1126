@@ -150,7 +150,10 @@ class ResponseContextBuilder:
             citation = chunk.get("filename", "unknown")
             final_score = float(chunk.get("final_score", chunk.get("score", 0.0)))
             text = str(chunk.get("text") or "")
-            section_parts = [f"[{citation_id}] {citation} (score: {final_score:.2f})"]
+            header = f"[{citation_id}] {citation}"
+            if breadcrumb := chunk.get("breadcrumb"):
+                header = f"{header} :: {breadcrumb}"
+            section_parts = [f"{header} (score: {final_score:.2f})"]
             if text:
                 section_parts.append(text)
             lines.append("\n".join(section_parts))

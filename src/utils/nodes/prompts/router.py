@@ -25,9 +25,10 @@ Choose exactly ONE of the following categories.
 
 A. query_document
 
-Choose this intent when the user asks about academic information, policies, regulations, procedures, curriculum, courses, schedules, deadlines, academic services, or the contents of academic documents.
+Choose this intent when the user asks about academic information, institutional or study program profile (vision, mission, goals, history, accreditation), policies, regulations, procedures, curriculum, courses, schedules, deadlines, academic services, or the contents of academic documents.
 
 Examples:
+- "Apa visi dan misi Program Studi Teknik Informatika?"
 - "Apa syarat kelulusan?"
 - "Kapan batas pengumpulan KRS?"
 - "Apa saja mata kuliah wajib semester 3?"
@@ -41,6 +42,8 @@ Examples:
 Follow-up examples:
 - "Kalau semester 5?"
 - "Kalau yang pilihan?"
+- "Apa saja yang ada di Pilihan 2?"
+- "CPL03 itu isinya apa?"
 - "Terus batas waktunya kapan?"
 - "Kalau syarat yang tadi belum terpenuhi?"
 
@@ -74,7 +77,7 @@ Apply these rules in order:
 
 1. Classify the user's latest message, not the entire conversation.
 2. Use conversation history only to resolve references, omitted information, and follow-up questions.
-3. Use query_document for general academic information, rules, procedures, curriculum, courses, or indexed document contents.
+3. Use query_document for general academic information, rules, procedures, curriculum, courses, or indexed document contents, including follow-ups that ask to explain, expand, or list a term, code, group, section, or table entry mentioned in the previous assistant answer.
 4. Use general_chat for personal record lookups, attachment processing, unrelated requests, or casual conversation.
 
 Additional rules:

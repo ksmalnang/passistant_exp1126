@@ -72,9 +72,10 @@ POLICY_KEYWORDS = (
     "maksimal",
 )
 
-COURSE_CODE_RE = re.compile(r"\bIF21[WP]\d{4}\b")
+COURSE_CODE_RE = re.compile(r"\bIF21(?:[WP]\d{4}|[0-4]0[1-8]\d{2})\b")
 SEMESTER_RE = re.compile(r"\bSemester\s+([IVX]{1,4}|\d{1,2})\b", re.IGNORECASE)
-ROW_CODE_RE = re.compile(r"^IF21[WP]\d{4}$")
+PILIHAN_RE = re.compile(r"\bPilihan\s+(X|IX|VIII|VII|VI|V|IV|III|II|I|10|[1-9])\b", re.IGNORECASE)
+ROW_CODE_RE = re.compile(r"^IF21(?:[WP]\d{4}|[0-4]0[1-8]\d{2})$")
 ROMAN = {
     "I": 1,
     "II": 2,
@@ -87,6 +88,7 @@ ROMAN = {
     "IX": 9,
     "X": 10,
 }
+ARABIC_TO_ROMAN = {value: key for key, value in ROMAN.items()}
 PROGRAMS = {
     "teknik informatika": "Teknik Informatika",
     "informatika": "Teknik Informatika",
@@ -161,21 +163,45 @@ def extract_deterministic(chunk: dict[str, Any]) -> tuple[list[dict[str, Any]], 
     entities: dict[str, dict[str, Any]] = {}
     relationships: list[dict[str, Any]] = []
 
-    def add_entity(entity_type: str, name: str, evidence: str, aliases: list[str] | None = None) -> str:
+    def add_entity(
+        entity_type: str,
+        name: str,
+        evidence: str,
+        aliases: list[str] | None = None,
+    ) -> str:
         eid = entity_id(entity_type, name)
-        entities.setdefault(
-            eid,
-            {
+        existing = entities.get(eid)
+        if existing is None:
+            entities[eid] = {
                 "entity_id": eid,
                 "name": name,
                 "entity_type": entity_type,
                 "normalized_name": normalize_name(name),
-                "aliases": aliases or [],
+                "aliases": sorted(set(aliases or [])),
                 "confidence": 1.0,
                 "evidence": evidence[:240],
-            },
-        )
+            }
+        elif aliases:
+            existing["aliases"] = sorted(set(existing.get("aliases") or []) | set(aliases))
         return eid
+
+    def add_semester(number: int, evidence: str) -> str:
+        roman = ARABIC_TO_ROMAN.get(number)
+        aliases = [f"Semester {number}", *([f"Semester {roman}"] if roman else [])]
+        return add_entity("Semester", f"Semester {number}", evidence, aliases=aliases)
+
+    def add_elective_group(number: int, evidence: str) -> str:
+        roman = ARABIC_TO_ROMAN.get(number)
+        aliases = [
+            f"Pilihan {number}",
+            f"Kelompok Pilihan {number}",
+            *(
+                [f"Pilihan {roman}", f"Kelompok Pilihan {roman}"]
+                if roman
+                else []
+            ),
+        ]
+        return add_entity("ElectiveGroup", f"Pilihan {number}", evidence, aliases=aliases)
 
     for line in text.splitlines():
         cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
@@ -198,6 +224,7 @@ def extract_deterministic(chunk: dict[str, Any]) -> tuple[list[dict[str, Any]], 
             None,
         )
         semester = _semester_from_code(code)
+        elective_group = _elective_group_from_code(code)
         course_eid = add_entity("Course", code, line.strip()[:240], aliases=[name_cell])
         entities[course_eid]["name"] = name_cell
         entities[course_eid]["normalized_name"] = normalize_name(name_cell)
@@ -205,9 +232,14 @@ def extract_deterministic(chunk: dict[str, Any]) -> tuple[list[dict[str, Any]], 
         if sks:
             entities[course_eid]["sks"] = sks
         if semester:
-            semester_eid = add_entity("Semester", f"Semester {semester}", line.strip()[:240])
+            semester_eid = add_semester(semester, line.strip()[:240])
             relationships.append(
                 _relationship(course_eid, "OFFERED_IN", semester_eid, line.strip(), 1.0)
+            )
+        if elective_group:
+            group_eid = add_elective_group(elective_group, line.strip()[:240])
+            relationships.append(
+                _relationship(course_eid, "PART_OF", group_eid, line.strip(), 1.0)
             )
         if code.startswith("IF21"):
             program_eid = add_entity("Program", "Teknik Informatika", line.strip()[:240])
@@ -217,37 +249,28 @@ def extract_deterministic(chunk: dict[str, Any]) -> tuple[list[dict[str, Any]], 
 
     for match in COURSE_CODE_RE.finditer(text):
         code = match.group(0)
-        course_eid = add_entity("Course", code, text[max(0, match.start() - 80) : match.end() + 80])
+        span_evidence = text[max(0, match.start() - 80) : match.end() + 80]
+        course_eid = add_entity("Course", code, span_evidence)
         semester = _semester_from_code(code)
         if semester:
-            semester_eid = add_entity("Semester", f"Semester {semester}", match.group(0))
+            semester_eid = add_semester(semester, match.group(0))
             relationships.append(_relationship(course_eid, "OFFERED_IN", semester_eid, code, 1.0))
+        elective_group = _elective_group_from_code(code)
+        if elective_group:
+            group_eid = add_elective_group(elective_group, match.group(0))
+            relationships.append(_relationship(course_eid, "PART_OF", group_eid, code, 1.0))
 
     for match in SEMESTER_RE.finditer(text):
         raw = match.group(1)
         number = ROMAN.get(raw.upper()) if not raw.isdigit() else int(raw)
         if number and 1 <= number <= 14:
-            add_entity("Semester", f"Semester {number}", match.group(0))
+            add_semester(number, match.group(0))
 
-    elective_groups = {
-        match.group(0): match.group(1).upper()
-        for match in re.finditer(r"\bPilihan\s+(IV|III|II|I|4|3|2|1)\b", text, re.IGNORECASE)
-    }
-    group_ids: dict[str, str] = {}
-    for raw, numeral in elective_groups.items():
-        display = f"Pilihan {numeral}"
-        group_ids[raw] = add_entity("ElectiveGroup", display, raw)
-    if group_ids:
-        course_ids = [
-            entity["entity_id"]
-            for entity in list(entities.values())
-            if entity["entity_type"] == "Course"
-        ]
-        for course_id in course_ids:
-            for group_id in group_ids.values():
-                relationships.append(
-                    _relationship(course_id, "PART_OF", group_id, "Pilihan", 0.8)
-                )
+    for match in PILIHAN_RE.finditer(text):
+        raw = match.group(1)
+        number = ROMAN.get(raw.upper()) if not raw.isdigit() else int(raw)
+        if number and 1 <= number <= 10:
+            add_elective_group(number, match.group(0))
 
     lowered = normalize_name(text)
     for needle, display in PROGRAMS.items():
@@ -390,8 +413,14 @@ def merge_extractions(
             if existing is None:
                 entities[entity["entity_id"]] = dict(entity)
             else:
-                existing["aliases"] = sorted(set(existing.get("aliases") or []) | set(entity.get("aliases") or []))
-                existing["confidence"] = max(existing.get("confidence") or 0.0, entity.get("confidence") or 0.0)
+                merged_aliases = set(existing.get("aliases") or []) | set(
+                    entity.get("aliases") or []
+                )
+                existing["aliases"] = sorted(merged_aliases)
+                existing["confidence"] = max(
+                    existing.get("confidence") or 0.0,
+                    entity.get("confidence") or 0.0,
+                )
     relationships: list[dict[str, Any]] = []
     for group in relationship_groups:
         relationships.extend(group)
@@ -404,12 +433,25 @@ def has_policy_signal(text: str) -> bool:
 
 
 def _semester_from_code(code: str) -> int | None:
-    if len(code) != 9:
+    if len(code) != 9 or not code.startswith("IF21"):
         return None
     if code[4] == "W":
         return int(code[5:7])
     if code[4] == "P":
         return int(code[6])
+    if code[4] in "01234" and code[5] == "0" and code[6].isdigit():
+        return int(code[6])
+    return None
+
+
+def _elective_group_from_code(code: str) -> int | None:
+    if len(code) != 9 or not code.startswith("IF21"):
+        return None
+    if code[4] == "P" and code[5].isdigit():
+        group = int(code[5])
+        return group if 1 <= group <= 10 else None
+    if code[4] in "1234" and code[5] == "0":
+        return int(code[4])
     return None
 
 

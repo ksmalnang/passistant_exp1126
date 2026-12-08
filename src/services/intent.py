@@ -47,12 +47,21 @@ academic_service_keywords = (
     "profil lulusan",
     "capaian pembelajaran",
     "cpl",
+    "visi",
+    "misi",
     "visi misi",
+    "jati diri",
+    "tujuan program studi",
+    "tujuan prodi",
+    "tujuan fakultas",
     "syarat kelulusan",
     "kalender akademik",
     "beasiswa",
     "jadwal kuliah",
     "mata kuliah",
+    "matakuliah",
+    "mata kuliah pilihan",
+    "kelompok pilihan",
     "rps",
     "dokumen",
     "cuti akademik",
@@ -168,7 +177,13 @@ valid_intents = {
 }
 
 INTENT_LABELS: dict[str, str] = {
-    "query_document": "The user is asking about academic policies, graduate, courses, procedures, deadlines, services, or the contents of documents (system-provided), including a follow-up that refers back to such a topic.",
+    "query_document": (
+        "The user is asking about academic policies, institutional or study program "
+        "profile (vision, mission, goals, history, accreditation), graduate profile, "
+        "courses, procedures, deadlines, services, or the contents of documents "
+        "(system-provided), including follow-ups that refer back to such a topic or "
+        "drill into a term, code, group, or table entry from the previous answer."
+    ),
     "general_chat": "A greeting or casual conversation, or a message with no academic referent even after resolving pronouns and ellipsis against the conversation history.",
 }
 
@@ -294,9 +309,11 @@ class JevIntentClassifier:
                 instructions=(
                     "Classify the latest user message into exactly one intent "
                     "category, reading it in the context of the conversation. "
-                    "Use query_document for academic policies and indexed document "
-                    "contents. Personal record lookups and attachments are unavailable; "
-                    "use general_chat for those requests."
+                    "Use query_document for academic policies, indexed document "
+                    "contents, and follow-ups asking about a term, code, group, or "
+                    "table entry mentioned in the previous answer. Personal record "
+                    "lookups and attachments are unavailable; use general_chat for "
+                    "those requests."
                 ),
                 criteria=INTENT_LABELS,
                 session_id=session_id,

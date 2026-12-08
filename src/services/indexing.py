@@ -14,7 +14,7 @@ from tenacity import retry, retry_if_exception_type, stop_after_attempt
 
 from src.clients.redis import RedisCache, get_cache, invalidate_search_cache
 from src.config import get_settings
-from src.services.chunking import split_token_spans
+from src.services.chunking import build_chunk_breadcrumbs, split_token_spans
 from src.services.document_locks import knowledge_base_lock
 from src.utils.state import DocumentUpload
 
@@ -32,6 +32,7 @@ class ChunkMetadata:
     start_char: int
     end_char: int
     token_count: int
+    breadcrumb: str | None = None
 
 
 @dataclass(slots=True)
@@ -208,7 +209,10 @@ class DocumentIndexingService:
         """Assign a chunk ID, index, and page numbers to each raw chunk."""
         chunks: list[ChunkMetadata] = []
         encoder = tiktoken.get_encoding(self._chunk_encoding)
-        for index, (chunk_start, chunk_end) in enumerate(spans):
+        breadcrumbs = build_chunk_breadcrumbs(full_text, spans)
+        for index, ((chunk_start, chunk_end), breadcrumb) in enumerate(
+            zip(spans, breadcrumbs, strict=True)
+        ):
             chunk_text = full_text[chunk_start:chunk_end]
             page_numbers = self._pages_for_span(chunk_start, chunk_end, page_boundaries)
 
@@ -221,6 +225,7 @@ class DocumentIndexingService:
                     start_char=chunk_start,
                     end_char=chunk_end,
                     token_count=len(encoder.encode_ordinary(chunk_text)),
+                    breadcrumb=breadcrumb,
                 )
             )
         return chunks
@@ -248,7 +253,10 @@ class DocumentIndexingService:
     ) -> list[PointStruct]:
         """Embed chunks and build Qdrant point structs in batches."""
         embeddings_client = self._vs._get_embeddings()
-        all_texts = [chunk.text for chunk in chunks]
+        all_texts = [
+            f"{chunk.breadcrumb}\n{chunk.text}" if chunk.breadcrumb else chunk.text
+            for chunk in chunks
+        ]
         all_embeddings: list[list[float]] = []
 
         for batch_start in range(0, len(all_texts), self._EMBEDDING_BATCH_SIZE):
@@ -278,11 +286,16 @@ class DocumentIndexingService:
                 "chunk_overlap_tokens": self._chunk_overlap,
                 "source_locations": [{"page": page} for page in chunk.page_numbers],
             }
+            if chunk.breadcrumb:
+                payload["breadcrumb"] = chunk.breadcrumb
 
             vectors: dict[str, Any] | list[float] = embedding
             bm25_vector = None
             if self._vs._supports_bm25_vectors():
-                bm25_vector = self._vs._build_bm25_vector(chunk.text)
+                bm25_input = (
+                    f"{chunk.breadcrumb}\n{chunk.text}" if chunk.breadcrumb else chunk.text
+                )
+                bm25_vector = self._vs._build_bm25_vector(bm25_input)
 
             if bm25_vector is not None:
                 vectors = {
