@@ -30,7 +30,7 @@ def _closed_error(message_type):
     )
 
 
-def _scope():
+def _scope(headers: list[tuple[bytes, bytes]] | None = None):
     return {
         "type": "websocket",
         "asgi": {"version": "3.0", "spec_version": "2.4"},
@@ -38,7 +38,7 @@ def _scope():
         "path": f"/ws/{THREAD_ID}",
         "root_path": "",
         "query_string": b"",
-        "headers": [],
+        "headers": list(headers or []),
         "client": (HOST, 50000),
         "server": ("testserver", 80),
         "subprotocols": [],
@@ -48,7 +48,14 @@ def _scope():
 class _SocketTransport:
     """An ASGI transport that rejects sends after the peer closes, like Uvicorn."""
 
-    def __init__(self, *messages, send_failure=None, fail_on_send=1, close_on_failure=True):
+    def __init__(
+        self,
+        *messages,
+        send_failure=None,
+        fail_on_send=1,
+        close_on_failure=True,
+        headers: list[tuple[bytes, bytes]] | None = None,
+    ):
         self.incoming = asyncio.Queue()
         for message in ({"type": "websocket.connect"}, *messages):
             self.incoming.put_nowait(message)
@@ -58,6 +65,7 @@ class _SocketTransport:
         self.send_failure = send_failure
         self.fail_on_send = fail_on_send
         self.close_on_failure = close_on_failure
+        self.headers = headers
         self.send_count = 0
 
     async def receive(self):
@@ -80,7 +88,7 @@ class _SocketTransport:
             self.closed = True
 
     async def run(self, app):
-        await asyncio.wait_for(app(_scope(), self.receive, self.send), timeout=5)
+        await asyncio.wait_for(app(_scope(self.headers), self.receive, self.send), timeout=5)
         # The resumable run may continue independently after socket delivery ends.
         run = chat_service._active_runs.get(THREAD_ID)
         if run is not None and run.task is not None:
@@ -194,12 +202,7 @@ async def test_interrupted_socket_can_resume_the_same_run(
     resumed = _SocketTransport(
         {
             "type": "websocket.receive",
-            "text": json.dumps(
-                {
-                    "message": valid_academic_message,
-                    "last_event_id": cursor["event_id"],
-                }
-            ),
+            "text": json.dumps({"last_event_id": cursor["event_id"]}),
         },
         {"type": "websocket.disconnect", "code": 1000},
     )
@@ -260,3 +263,46 @@ async def test_unrelated_send_error_remains_visible(
     assert connection.sent[-1]["code"] == 1011
     assert len(_errors(caplog)) == 1
     assert "unexpected send failure" in _errors(caplog)[0].getMessage()
+
+
+async def test_websocket_rejects_disallowed_origin_before_accept(app, socket_backend, monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(
+        "src.api.routes.websocket.get_settings",
+        lambda: SimpleNamespace(
+            CORS_ALLOWED_ORIGINS=["https://allowed.example"],
+            is_production=True,
+        ),
+    )
+    connection = _SocketTransport(
+        {"type": "websocket.disconnect", "code": 1000},
+        headers=[(b"origin", b"https://evil.example"), (b"host", b"api.example")],
+    )
+
+    await connection.run(app)
+
+    assert [m["type"] for m in connection.attempts] == ["websocket.close"]
+    assert connection.attempts[0]["code"] == 1008
+
+
+async def test_websocket_allows_configured_and_same_origin(app, socket_backend, monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(
+        "src.api.routes.websocket.get_settings",
+        lambda: SimpleNamespace(
+            CORS_ALLOWED_ORIGINS=["https://allowed.example/"],
+            is_production=True,
+        ),
+    )
+    for headers in (
+        [(b"origin", b"https://allowed.example"), (b"host", b"api.example")],
+        [(b"origin", b"http://api.example"), (b"host", b"api.example")],
+    ):
+        connection = _SocketTransport(
+            {"type": "websocket.disconnect", "code": 1000},
+            headers=headers,
+        )
+        await connection.run(app)
+        assert [m["type"] for m in connection.attempts] == ["websocket.accept"]

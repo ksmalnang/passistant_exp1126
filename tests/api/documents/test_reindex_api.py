@@ -224,7 +224,8 @@ async def test_reindex_indexing_failure_returns_500(
     )
 
     assert response.status_code == 500
-    assert "indexing exploded" in response.json()["detail"]
+    assert response.json()["detail"] == "Reindex failed."
+    assert "indexing exploded" not in response.text
 
 
 async def test_reindex_by_filename_returns_all_matches(
@@ -255,6 +256,24 @@ async def test_reindex_by_filename_missing_returns_404(
     )
 
     assert response.status_code == 404
+
+
+async def test_reindex_by_filename_sanitizes_internal_error(
+    api_client: httpx.AsyncClient,
+    reindex_backend: ReindexBackend,
+) -> None:
+    seed_ocr_cache(reindex_backend.cache, document_id="doc-bad", filename="broken.pdf")
+    reindex_backend.indexer.fail_for.add("doc-bad")
+
+    response = await api_client.post(
+        "/documents/reindex/by-filename/broken.pdf",
+        headers=ADMIN_HEADERS,
+    )
+
+    assert response.status_code == 200
+    assert "indexing exploded" not in response.text
+    assert response.json()[0]["status"] == "failed"
+    assert response.json()[0]["error"] == "Reindex failed."
 
 
 async def test_bulk_job_lifecycle_reports_progress(
@@ -317,6 +336,16 @@ async def test_bulk_job_records_skipped_and_failed_without_stopping(
     assert by_id["missing"]["status"] == "skipped_no_cache"
     assert by_id["doc-bad"]["status"] == "failed"
     assert by_id["doc-bad"]["error"] == "indexing exploded for doc-bad"
+
+    http_status = await api_client.get(
+        f"/documents/reindex-jobs/{created.json()['job_id']}",
+        headers=ADMIN_HEADERS,
+    )
+    assert http_status.status_code == 200
+    assert "indexing exploded" not in http_status.text
+    http_by_id = {result["document_id"]: result for result in http_status.json()["results"]}
+    assert http_by_id["doc-bad"]["error"] == "Reindex failed."
+    assert "no OCR cache" in http_by_id["missing"]["error"]
 
 
 async def test_bulk_job_defaults_to_all_cached(

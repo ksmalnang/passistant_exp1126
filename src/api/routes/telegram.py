@@ -63,6 +63,16 @@ def get_telegram_adapter() -> TelegramBotAdapter:
     )
 
 
+async def aclose_telegram_bot() -> None:
+    """Shut down the cached Telegram bot client if one was created."""
+    if get_telegram_bot.cache_info().currsize == 0:
+        return
+    bot = get_telegram_bot()
+    get_telegram_adapter.cache_clear()
+    get_telegram_bot.cache_clear()
+    await bot.shutdown()
+
+
 async def _process_update(update: Update) -> None:
     """Run the chat turn after Telegram already got its 200."""
     try:

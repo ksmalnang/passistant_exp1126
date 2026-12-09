@@ -102,12 +102,17 @@ class ChatRunResumeError(LookupError):
     """The requested stream cursor is invalid or no longer retained."""
 
 
+class ChatRunConflictError(RuntimeError):
+    """Another chat run with a different prompt is already active for this thread."""
+
+
 @dataclass(slots=True)
 class _RunStreamState:
     """Shared replay state for a streamed run."""
 
     thread_id: str
     run_id: str
+    message: str = ""
     task: asyncio.Task[None] | None = None
     events: list[ChatStreamEvent] = field(default_factory=list)
     subscribers: set[asyncio.Queue[ChatStreamEvent | None]] = field(default_factory=set)
@@ -211,6 +216,18 @@ class ChatRouteService:
                 data={"code": "RESUME_UNAVAILABLE", "message": str(exc), "retryable": False},
             )
             return
+        except ChatRunConflictError as exc:
+            run_id = str(uuid.uuid4())
+            yield ChatStreamEvent(
+                event_id=f"{run_id}:1",
+                event_type="run.failed",
+                thread_id=thread_id or "",
+                run_id=run_id,
+                timestamp=datetime.now(UTC),
+                sequence=1,
+                data={"code": "RUN_IN_PROGRESS", "message": str(exc), "retryable": True},
+            )
+            return
         sequence = _cursor_sequence(last_event_id, run_state.run_id) if last_event_id else 0
         async with aclosing(self._subscribe_to_run(run_state, sequence)) as events:
             async for event in events:
@@ -241,16 +258,43 @@ class ChatRouteService:
             self._discard_evicted_runs()
             existing = self._active_runs.get(active_thread_id)
             if existing is not None and not existing.done.is_set():
-                return existing
+                if existing.message == message:
+                    return existing
+                raise ChatRunConflictError(
+                    f"A chat run is already in progress for thread '{active_thread_id}'."
+                )
 
             run_state = _RunStreamState(
-                thread_id=active_thread_id, run_id=str(uuid.uuid4()), streaming=streaming
+                thread_id=active_thread_id,
+                run_id=str(uuid.uuid4()),
+                message=message,
+                streaming=streaming,
             )
             self._active_runs[active_thread_id] = run_state
             run_state.task = asyncio.create_task(
                 self._produce_run_events(run_state=run_state, agent=agent, message=message)
             )
             return run_state
+
+    async def aclose(self) -> None:
+        """Cancel and drain active chat tasks during application shutdown."""
+        async with self._run_lock:
+            active = [
+                run
+                for run in self._active_runs.values()
+                if run.task is not None and not run.task.done()
+            ]
+            for run in active:
+                run.cancel_requested = True
+
+        tasks: list[asyncio.Task[None]] = []
+        for run in active:
+            await run.started.wait()
+            if run.task is not None and not run.task.done():
+                run.task.cancel()
+                tasks.append(run.task)
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     def _running_threads(self) -> set[str]:
         return {thread for thread, run in self._active_runs.items() if not run.done.is_set()}
@@ -462,6 +506,9 @@ chat_service = ChatRouteService(session_manager=session_manager)
 # --------------------------------------------------------------------------- #
 # Document ingestion
 # --------------------------------------------------------------------------- #
+UPLOAD_FAILURE_MESSAGE = "Document ingestion failed."
+
+
 async def _ingest_one(processor: DocumentProcessor, file: UploadFile) -> DocumentIngestionResponse:
     filename = file.filename or "upload"
     try:
@@ -474,8 +521,10 @@ async def _ingest_one(processor: DocumentProcessor, file: UploadFile) -> Documen
             filename=filename,
             document_type="other",
             status="failed",
-            error=str(exc),
+            error=UPLOAD_FAILURE_MESSAGE,
         )
+    finally:
+        await file.close()
     return DocumentIngestionResponse(
         success=document.processing_status.value == "completed",
         document_id=document.document_id,

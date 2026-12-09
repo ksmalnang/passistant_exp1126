@@ -33,9 +33,12 @@ uv run uvicorn src.api:app --reload --port 8000
   available when this limit has been exhausted.
 - Most errors use FastAPI's standard JSON shape: `{"detail":"..."}`. Chat
   guardrail rejections return `400`; rate limits return `429`.
-- The current CORS middleware allows `GET`, `POST`, and `OPTIONS`, with
-  `Content-Type` and `Authorization` headers. Cross-origin browser clients
-  using `DELETE` or `X-Admin-Key` need the deployment's CORS policy updated.
+- The CORS middleware allows `GET`, `POST`, `DELETE`, and `OPTIONS`, with
+  `Content-Type`, `Authorization`, `X-Admin-Key`, `Last-Event-ID`, and
+  `X-Request-ID` request headers, and exposes `X-Request-ID` and `Location`.
+  Wildcard origins (`*`) disable `allow_credentials` and are stripped when
+  `APP_ENV=production`. WebSocket handshakes enforce the same allowed-origin
+  policy when an `Origin` header is present.
 
 ## Endpoint summary
 
@@ -152,10 +155,13 @@ curl -N -X POST http://localhost:8000/chat/stream \
 ```
 
 To resume an in-memory run, send the last received event ID using either the
-`Last-Event-ID` header or the `last_event_id` query parameter. Event IDs have
+`Last-Event-ID` header or the `last_event_id` query parameter (you may omit
+`message` when resuming). Event IDs have
 the form `<run_id>:<sequence>` and must match an event in the retained run
 for the requested thread. An unavailable cursor returns a `run.failed` event
-with code `RESUME_UNAVAILABLE`. To start a new run, omit the cursor.
+with code `RESUME_UNAVAILABLE`. To start a new run, omit the cursor and provide
+a non-empty `message`. SSE responses include `Cache-Control: no-cache` and
+`X-Accel-Buffering: no`.
 
 ### `POST /chat/{thread_id}/cancel` — Stop
 
@@ -183,8 +189,10 @@ its last event ID until another run replaces it.
 Repeated Stop requests are idempotent. If a run already completed or failed,
 `200` returns its actual `completed` or `failed` status. A thread with no retained run
 returns `404`; a mismatched `run_id` returns `409` without cancelling anything.
-There is one active run per thread; simultaneous requests subscribe to or await
-that run.
+There is one active run per thread; simultaneous requests with the same prompt
+subscribe to or await that run, while a different prompt on a busy thread
+returns `409` on `/chat` or a `run.failed` event with code `RUN_IN_PROGRESS` on
+SSE/WebSocket.
 
 Cancellation is cooperative: synchronous work already running in worker threads
 and requests already sent to an upstream provider may finish independently.
@@ -196,11 +204,16 @@ original run (use one worker or sticky routing).
 
 ### `POST /upload`
 
-Upload one or more files as repeated `files` form fields. Supported formats are
-PDF, PNG, JPEG, GIF, and WEBP. The per-file limit is 50 MiB for PDFs and 10 MiB
-for images. The endpoint returns `201 Created` with one result per file and
-continues processing the remaining files after a failure. A file that produces
-zero indexable chunks has `success: false` and `status: "failed"`. Its OCR cache,
+Upload one or more files as repeated `files` form fields (up to
+`UPLOAD_MAX_FILES`, default `10`, per request). Supported formats are
+PDF, PNG, JPEG, GIF, and WEBP, verified by file magic bytes alongside declared
+content type and extension. Filenames are sanitized to their basename. The
+per-file limit is 50 MiB for PDFs and 10 MiB for images. Empty files and
+excessive batches return `400`; unsupported or spoofed media types return `415`;
+files that exceed their limits return `413`. The endpoint returns `201 Created`
+with one result per file and continues processing the remaining files after a
+failure. A file that produces zero indexable chunks or fails ingestion has
+`success: false`, `status: "failed"`, and a client-safe `error`. Its OCR cache,
 when available, can be used for reindexing.
 
 ```bash
@@ -211,8 +224,7 @@ curl -X POST http://localhost:8000/upload \
 
 Each result includes `success`, `document_id`, `filename`, `document_type`, and
 `status`. It may also include `document_title`, `parsed_pages`, `failed_pages`,
-`ocr_warnings`, `quality_warning`, or `error`. Unsupported media types return
-`415`; files that exceed their limits return `413`.
+`ocr_warnings`, `quality_warning`, or `error`.
 
 ### `GET /documents`
 
@@ -320,7 +332,8 @@ attachments). Rate-limit or input-guard rejections are returned as a
 
 Client disconnects stop socket delivery without sending further events or another
 close frame. The chat run remains available for replay; reconnect with
-`last_event_id` to resume the buffered stream. The same cursor checks apply
+`{"last_event_id": "..."}` (without needing to resend `message`) to resume the
+buffered stream. The same cursor checks apply
 to WebSocket and SSE. To stop generation explicitly,
 call `POST /chat/{thread_id}/cancel?run_id=...` while keeping the socket open;
 the socket receives `run.cancelled` and can then accept the next chat message.

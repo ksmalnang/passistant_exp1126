@@ -80,3 +80,37 @@ async def test_api_lifespan_02_cleanup_failure_is_structured(
     assert record.duration_ms >= 0
     assert record.exc_info is not None
     assert record.exc_info[0] is TimeoutError
+
+
+async def test_api_lifespan_03_shutdown_drains_active_chat_runs_before_closing_clients(
+    app: FastAPI,
+    chat_backend,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Shutdown cancels active chat tasks before closing shared clients."""
+    import asyncio
+
+    from src.api.services import chat_service
+    from tests.doubles import StoppableChatAgent
+
+    events: list[str] = []
+    agent = StoppableChatAgent("shutdown-thread")
+    chat_backend.agent_factory = lambda _: agent
+
+    async def close_clients() -> None:
+        events.append("clients_closed")
+
+    monkeypatch.setattr(VectorStoreTools, "warm_up", lambda self: None)
+    monkeypatch.setattr("src.api.aclose_all_clients", close_clients)
+
+    async with lifespan(app):
+        run_task = asyncio.create_task(
+            chat_service.handle_chat_message("Pertanyaan akademik?", thread_id="shutdown-thread")
+        )
+        await asyncio.wait_for(agent.started.wait(), timeout=5)
+        events.append("run_active")
+
+    assert agent.cleaned.is_set()
+    assert events == ["run_active", "clients_closed"]
+    with pytest.raises(Exception):
+        await asyncio.wait_for(run_task, timeout=5)

@@ -216,6 +216,14 @@ class ReindexJobRunner:
     def request_cancel(self, job_id: str) -> bool:
         return self._store.request_cancel(job_id)
 
+    async def aclose(self) -> None:
+        """Cancel and await active bulk reindex tasks during shutdown."""
+        tasks = [task for task in self._tasks if not task.done()]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
     async def _run(
         self,
         job_id: str,
@@ -304,3 +312,9 @@ def get_job_runner() -> ReindexJobRunner:
             store=ReindexJobStore(),
         )
     return _default_job_runner
+
+
+async def aclose_job_runner() -> None:
+    """Drain the process-wide bulk reindex job runner if one was created."""
+    if _default_job_runner is not None:
+        await _default_job_runner.aclose()

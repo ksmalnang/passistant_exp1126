@@ -24,7 +24,10 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.openapi.utils import get_openapi
 
 from src.__version__ import __version__
+from src.api.helpers import cors_middleware_options
 from src.api.routes.router import router
+from src.api.routes.telegram import aclose_telegram_bot
+from src.api.services import chat_service
 from src.clients import aclose_all_clients
 from src.config import (
     build_logging_config,
@@ -35,6 +38,7 @@ from src.config import (
 )
 from src.guardrails.rate_limit import InMemoryRateLimiter
 from src.services.graph_sync import graph_sync_lifespan
+from src.services.reindex_jobs import aclose_job_runner
 from src.utils.vector_store import VectorStoreTools
 
 configure_logging()
@@ -92,6 +96,26 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     try:
         logger.info("Shutting down %s", app.title, extra={"event": "shutdown"})
         started = time.perf_counter()
+        for name, closer in (
+            ("chat_service.aclose", chat_service.aclose),
+            ("aclose_job_runner", aclose_job_runner),
+            ("aclose_telegram_bot", aclose_telegram_bot),
+        ):
+            step_started = time.perf_counter()
+            try:
+                await closer()
+            except Exception as exc:
+                logger.warning(
+                    "Shutdown cleanup failed in %s: %s",
+                    name,
+                    exc,
+                    exc_info=True,
+                    extra={
+                        "event": "shutdown_cleanup_failed",
+                        "component": name,
+                        "duration_ms": round((time.perf_counter() - step_started) * 1000),
+                    },
+                )
         await aclose_all_clients()
         logger.info(
             "Shutdown cleanup finished in %.0f ms",
@@ -112,10 +136,6 @@ app = FastAPI(
     openapi_version="3.0.3",
     lifespan=lifespan,
 )
-
-allowed_origins = settings.CORS_ALLOWED_ORIGINS
-if settings.is_production and allowed_origins == ["*"]:
-    allowed_origins = []
 
 app.state.rate_limiter = InMemoryRateLimiter(limit=settings.RATE_LIMIT_PER_MINUTE)
 
@@ -156,13 +176,7 @@ async def log_context_middleware(request: Request, call_next):
         reset_log_context(token)
 
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=allowed_origins,
-    allow_credentials=True,
-    allow_methods=["GET", "POST", "OPTIONS"],
-    allow_headers=["Content-Type", "Authorization"],
-)
+app.add_middleware(CORSMiddleware, **cors_middleware_options(settings))
 app.include_router(router)
 
 

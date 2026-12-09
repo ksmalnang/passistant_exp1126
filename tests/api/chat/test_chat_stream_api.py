@@ -64,6 +64,8 @@ async def test_api_09_chat_stream_emits_ordered_sse_events(
 
     assert response.status_code == 200
     assert response.headers["content-type"].startswith("text/event-stream")
+    assert response.headers["cache-control"] == "no-cache"
+    assert response.headers["x-accel-buffering"] == "no"
 
     frames = parse_sse_frames(response.text)
     events = [frame["event"] for frame in frames]
@@ -299,3 +301,70 @@ async def test_retrieval_failure_returns_a_safe_error(
         assert response.status_code == 500
         assert "document database" in response.json()["detail"]
     response_node.run.assert_not_called()
+
+
+async def test_stream_resume_allows_omitting_message_while_new_stream_requires_it(
+    api_client: httpx.AsyncClient,
+    scripted_backend: ChatBackend,
+    valid_academic_message: str,
+) -> None:
+    missing_message = await api_client.post("/chat/stream", data={"thread_id": "resume-no-msg"})
+    assert missing_message.status_code == 422
+
+    first = await api_client.post(
+        "/chat/stream",
+        data=make_chat_payload(valid_academic_message, thread_id="resume-no-msg"),
+    )
+    first_frames = parse_sse_frames(first.text)
+    cursor = first_frames[0]["id"]
+
+    resumed = await api_client.post(
+        "/chat/stream",
+        data={"thread_id": "resume-no-msg"},
+        headers={"Last-Event-ID": cursor},
+    )
+    assert resumed.status_code == 200
+    resumed_frames = parse_sse_frames(resumed.text)
+    assert resumed_frames[-1]["event"] == "run.completed"
+    assert resumed_frames[-1]["payload"]["run_id"] == first_frames[0]["payload"]["run_id"]
+    assert len(scripted_backend.last_agent.stream_calls) == 1
+
+
+async def test_concurrent_different_message_on_same_thread_conflicts(
+    api_client: httpx.AsyncClient,
+    chat_backend: ChatBackend,
+) -> None:
+    import asyncio
+
+    from tests.doubles import StoppableChatAgent
+
+    thread_id = "busy-thread"
+    agent = StoppableChatAgent(thread_id)
+    chat_backend.agent_factory = lambda _: agent
+
+    first = asyncio.create_task(
+        api_client.post(
+            "/chat/stream",
+            data=make_chat_payload("Pertanyaan pertama?", thread_id=thread_id),
+        )
+    )
+    try:
+        await asyncio.wait_for(agent.started.wait(), timeout=5)
+
+        conflict_chat = await api_client.post(
+            "/chat",
+            data=make_chat_payload("Pertanyaan berbeda?", thread_id=thread_id),
+        )
+        assert conflict_chat.status_code == 409
+
+        conflict_stream = await api_client.post(
+            "/chat/stream",
+            data=make_chat_payload("Pertanyaan berbeda lagi?", thread_id=thread_id),
+        )
+        frames = parse_sse_frames(conflict_stream.text)
+        assert [frame["event"] for frame in frames] == ["run.failed"]
+        assert frames[0]["data"]["code"] == "RUN_IN_PROGRESS"
+        assert frames[0]["data"]["retryable"] is True
+    finally:
+        agent.release.set()
+        await asyncio.wait_for(first, timeout=5)

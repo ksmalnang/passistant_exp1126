@@ -8,12 +8,15 @@ import uuid
 from contextlib import suppress
 from datetime import UTC, datetime
 from typing import Any
+from urllib.parse import urlparse
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from starlette.websockets import WebSocketState
 
+from src.api.helpers import resolve_cors_origins
 from src.api.models import ChatStreamEvent
 from src.api.services import chat_service
+from src.config import get_settings
 from src.guardrails.input_guard import InputGuard
 
 logger = logging.getLogger(__name__)
@@ -24,6 +27,12 @@ _guard = InputGuard()
 @router.websocket("/ws/{thread_id}")
 async def websocket_endpoint(websocket: WebSocket, thread_id: str):
     """WebSocket endpoint for real-time chat."""
+    origin = websocket.headers.get("origin")
+    if origin is not None and not _is_origin_allowed(origin, websocket.headers.get("host")):
+        logger.warning("WebSocket rejected disallowed origin: %s", origin)
+        await websocket.close(code=1008)
+        return
+
     await websocket.accept()
 
     try:
@@ -44,19 +53,23 @@ async def websocket_endpoint(websocket: WebSocket, thread_id: str):
                 )
                 continue
 
-            guard_result = _guard.validate(message)
-            if not guard_result.safe:
-                await _send_socket_event(
-                    websocket,
-                    _build_socket_error_event(
-                        thread_id=thread_id,
-                        message=f"Message rejected: {guard_result.reason}",
-                    ),
-                )
-                continue
+            if last_event_id is None:
+                guard_result = _guard.validate(message)
+                if not guard_result.safe:
+                    await _send_socket_event(
+                        websocket,
+                        _build_socket_error_event(
+                            thread_id=thread_id,
+                            message=f"Message rejected: {guard_result.reason}",
+                        ),
+                    )
+                    continue
+                sanitized_message = guard_result.sanitized or message.strip()
+            else:
+                sanitized_message = message.strip()
 
             async for event in chat_service.stream_chat_message(
-                message=guard_result.sanitized or message.strip(),
+                message=sanitized_message,
                 thread_id=thread_id,
                 last_event_id=last_event_id,
             ):
@@ -69,6 +82,18 @@ async def websocket_endpoint(websocket: WebSocket, thread_id: str):
             # The transport may close between the state check and this cleanup.
             with suppress(WebSocketDisconnect, OSError, RuntimeError):
                 await websocket.close(code=1011)
+
+
+def _is_origin_allowed(origin: str, host: str | None) -> bool:
+    normalized = origin.rstrip("/")
+    allowed = resolve_cors_origins(get_settings())
+    if "*" in allowed or normalized in allowed:
+        return True
+    if host:
+        parsed = urlparse(normalized)
+        if parsed.scheme.lower() in {"http", "https"} and parsed.netloc.lower() == host.lower():
+            return True
+    return False
 
 
 def _socket_connected(websocket: WebSocket) -> bool:

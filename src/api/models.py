@@ -18,6 +18,15 @@ class ChatInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class ChatStreamInput(BaseModel):
+    """Chat stream request form data; message may be omitted when resuming a run."""
+
+    message: str | None = None
+    thread_id: str | None = None
+
+    model_config = ConfigDict(extra="forbid")
+
+
 class ChatResponse(BaseModel):
     """Chat response payload."""
 

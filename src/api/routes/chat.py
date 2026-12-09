@@ -7,15 +7,24 @@ from fastapi import (
     APIRouter,
     Depends,
     Form,
+    Header,
     HTTPException,
+    Query,
     Request,
     status,
 )
 from fastapi.responses import StreamingResponse
 
-from src.api.models import ChatCancelResponse, ChatInput, ChatResponse, ErrorResponse
+from src.api.models import (
+    ChatCancelResponse,
+    ChatInput,
+    ChatResponse,
+    ChatStreamInput,
+    ErrorResponse,
+)
 from src.api.services import (
     ChatRunCancelledError,
+    ChatRunConflictError,
     ChatRunFailedError,
     ChatRunMismatchError,
     ChatRunNotFoundError,
@@ -43,15 +52,19 @@ def _enforce_rate_limit(request: Request) -> None:
 router = APIRouter()
 
 
+def _validate_message(message: str) -> str:
+    result = _guard.validate(message)
+    if not result.safe:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, f"Message rejected: {result.reason}")
+    return result.sanitized or message.strip()
+
+
 async def _chat_input(
     data: Annotated[ChatInput, Form()],
 ) -> ChatInput:
-    """Parse the form and run the input guard once, for every chat route."""
-    result = _guard.validate(data.message)
-    if not result.safe:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, f"Message rejected: {result.reason}")
+    """Parse the form and run the input guard once, for non-streaming chat."""
     return ChatInput(
-        message=result.sanitized or data.message.strip(),
+        message=_validate_message(data.message),
         thread_id=data.thread_id,
     )
 
@@ -64,7 +77,14 @@ def _sse(events: AsyncIterator[Any]) -> StreamingResponse:
         async for event in events:
             yield chat_service.encode_sse_event(event)
 
-    return StreamingResponse(encoded(), media_type="text/event-stream")
+    return StreamingResponse(
+        encoded(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @router.post(
@@ -73,7 +93,10 @@ def _sse(events: AsyncIterator[Any]) -> StreamingResponse:
     dependencies=[Depends(_enforce_rate_limit)],
     responses={
         **ERROR_RESPONSES,
-        409: {"model": ErrorResponse, "description": "The chat run was cancelled."},
+        409: {
+            "model": ErrorResponse,
+            "description": "The chat run was cancelled or another run is already in progress.",
+        },
         500: {"model": ErrorResponse, "description": "The chat run failed."},
     },
 )
@@ -83,7 +106,7 @@ async def chat(data: ChatInputDep) -> ChatResponse:
         return await chat_service.handle_chat_message(
             message=data.message, thread_id=data.thread_id
         )
-    except ChatRunCancelledError as exc:
+    except (ChatRunCancelledError, ChatRunConflictError) as exc:
         raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
     except ChatRunFailedError as exc:
         raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, str(exc)) from exc
@@ -95,13 +118,27 @@ async def chat(data: ChatInputDep) -> ChatResponse:
     dependencies=[Depends(_enforce_rate_limit)],
     responses=ERROR_RESPONSES,
 )
-async def chat_stream(data: ChatInputDep, request: Request) -> StreamingResponse:
+async def chat_stream(
+    data: Annotated[ChatStreamInput, Form()],
+    last_event_id_header: Annotated[str | None, Header(alias="Last-Event-ID")] = None,
+    last_event_id_query: Annotated[str | None, Query(alias="last_event_id")] = None,
+) -> StreamingResponse:
     """Same as `/chat`, but replies with SSE events."""
-    last_event_id = request.headers.get("Last-Event-ID")
+    last_event_id = (
+        last_event_id_header if last_event_id_header is not None else last_event_id_query
+    )
     if last_event_id is None:
-        last_event_id = request.query_params.get("last_event_id")
+        if not data.message:
+            raise HTTPException(
+                status.HTTP_422_UNPROCESSABLE_CONTENT,
+                "Field 'message' is required when starting a new stream.",
+            )
+        message = _validate_message(data.message)
+    else:
+        message = (data.message or "").strip()
+
     events = chat_service.stream_chat_message(
-        message=data.message,
+        message=message,
         thread_id=data.thread_id,
         last_event_id=last_event_id,
     )

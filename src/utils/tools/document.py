@@ -12,6 +12,22 @@ from src.utils.state import DocumentType, DocumentUpload
 
 logger = logging.getLogger(__name__)
 
+_SAFE_STORAGE_SUFFIX = re.compile(r"^\.[a-z0-9]{1,10}$")
+_CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def sanitize_filename(filename: str | None) -> str:
+    """Strip directory components, control characters, and unsafe leading dots."""
+    raw = (filename or "").replace("\\", "/").rsplit("/", 1)[-1]
+    cleaned = _CONTROL_CHARS.sub("", raw).strip().lstrip(".")
+    if not cleaned:
+        return "upload"
+    if len(cleaned) > 255:
+        suffix = Path(cleaned).suffix[:16]
+        stem = cleaned[: 255 - len(suffix)].rstrip(".")
+        return f"{stem or 'upload'}{suffix}"
+    return cleaned
+
 
 class DocumentTools:
     """Persist raw uploaded files and infer lightweight metadata.
@@ -215,17 +231,19 @@ class DocumentTools:
             DocumentUpload with local storage metadata
         """
         document_id = str(uuid.uuid4())
-        file_extension = Path(original_filename).suffix
+        safe_filename = sanitize_filename(original_filename)
+        raw_suffix = Path(safe_filename).suffix.lower()
+        file_extension = raw_suffix if _SAFE_STORAGE_SUFFIX.match(raw_suffix) else ""
         storage_filename = f"{document_id}{file_extension}"
         storage_path = self.raw_dir / storage_filename
         storage_path.write_bytes(file_bytes)
 
-        mime_type, _ = mimetypes.guess_type(original_filename)
+        mime_type, _ = mimetypes.guess_type(safe_filename)
         document = DocumentUpload(
             document_id=document_id,
-            filename=original_filename,
+            filename=safe_filename,
             file_path=str(storage_path),
-            document_type=self._detect_document_type(original_filename),
+            document_type=self._detect_document_type(safe_filename),
             mime_type=mime_type or "application/octet-stream",
             file_size=len(file_bytes),
         )
@@ -234,7 +252,7 @@ class DocumentTools:
             "Document saved",
             extra={
                 "document_id": document_id,
-                "uploaded_filename": original_filename,
+                "uploaded_filename": safe_filename,
                 "file_size_bytes": len(file_bytes),
             },
         )

@@ -367,6 +367,11 @@ class Settings(BaseSettings):
     CORS_ALLOWED_ORIGINS: list[str] = Field(default_factory=lambda: ["*"])
     RATE_LIMIT_PER_MINUTE: int = Field(default=20)
     SESSION_MAX_ACTIVE: int = Field(default=100)
+    UPLOAD_MAX_FILES: int = Field(
+        default=10,
+        ge=1,
+        description="Maximum number of files accepted in a single /upload request",
+    )
 
     # --- Telegram Bot ---
     TELEGRAM_BOT_TOKEN: Optional[str] = Field(default=None)

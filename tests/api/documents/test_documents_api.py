@@ -59,7 +59,8 @@ async def test_api_06_upload_reports_ingestion_failure(
     assert result["success"] is False
     assert result["filename"] == "corrupt.pdf"
     assert result["status"] == "failed"
-    assert "OCR extraction failed for corrupt PDF" in result["error"]
+    assert result["error"] == "Document ingestion failed."
+    assert "OCR extraction failed for corrupt PDF" not in response.text
     assert documents_backend.indexed_document_ids == []
 
 
@@ -108,12 +109,74 @@ async def test_api_08_upload_rejects_oversized_and_empty_files(
     assert "too large" in oversized.json()["detail"]
     assert documents_backend.uploads == []
 
-    documents_backend.fail_with = ValueError("Empty document payload")
     empty = await api_client.post(
         "/upload",
         files=[make_upload("empty.pdf", b"", "application/pdf")],
     )
 
-    assert empty.status_code == 201
-    assert empty.json()[0]["status"] == "failed"
+    assert empty.status_code == 400
+    assert "empty" in empty.json()["detail"].lower()
+    assert documents_backend.uploads == []
     assert documents_backend.indexed_document_ids == []
+
+
+async def test_upload_rejects_spoofed_mime_and_extension_mismatch(
+    api_client: httpx.AsyncClient,
+    documents_backend: FakeDocumentProcessor,
+    sample_pdf_bytes: bytes,
+) -> None:
+    png_stub = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
+    spoofed_cases = [
+        make_upload("fake.pdf", b"MZ\x90\x00not-a-pdf", "application/pdf"),
+        make_upload("evil.exe", sample_pdf_bytes, "application/pdf"),
+        make_upload("mismatched.pdf", png_stub, "application/pdf"),
+        make_upload("mismatched.png", sample_pdf_bytes, "image/png"),
+    ]
+
+    for part in spoofed_cases:
+        response = await api_client.post("/upload", files=[part])
+        assert response.status_code == 415, part[1][0]
+
+    assert documents_backend.uploads == []
+
+    valid_png = await api_client.post(
+        "/upload",
+        files=[make_upload("calendar.png", png_stub, "image/png")],
+    )
+    assert valid_png.status_code == 201
+    assert valid_png.json()[0]["filename"] == "calendar.png"
+
+
+async def test_upload_sanitizes_filename_and_enforces_batch_limit(
+    api_client: httpx.AsyncClient,
+    documents_backend: FakeDocumentProcessor,
+    sample_pdf_bytes: bytes,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.config import get_settings
+
+    monkeypatch.setattr(get_settings(), "UPLOAD_MAX_FILES", 2)
+
+    too_many = await api_client.post(
+        "/upload",
+        files=[
+            make_upload("a.pdf", sample_pdf_bytes, "application/pdf"),
+            make_upload("b.pdf", sample_pdf_bytes, "application/pdf"),
+            make_upload("c.pdf", sample_pdf_bytes, "application/pdf"),
+        ],
+    )
+    assert too_many.status_code == 400
+    assert "Too many files" in too_many.json()["detail"]
+    assert documents_backend.uploads == []
+
+    traversal = await api_client.post(
+        "/upload",
+        files=[make_upload("../../etc/..handbook.pdf", sample_pdf_bytes, "application/pdf")],
+    )
+    assert traversal.status_code == 201
+    assert traversal.json()[0]["filename"] == "handbook.pdf"
+    assert documents_backend.uploads[0][0] == "handbook.pdf"
+
+    from src.utils.tools.document import sanitize_filename
+
+    assert sanitize_filename("..\\..\\secret\\..guide\x00\n.pdf") == "guide.pdf"
