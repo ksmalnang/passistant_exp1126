@@ -182,7 +182,7 @@ Config in `langgraph.json` points to `src/agent.py:compiled_app`.
 ## Post-Deployment Checklist
 
 1. **Verify health endpoint**: `GET /health` should return healthy status for Qdrant and Redis
-2. **Ingest documents**: Upload academic PDFs via `POST /upload`
+2. **Ingest documents**: Upload academic PDFs via `POST /documents` (with `X-Admin-Key`)
 3. **Verify ingestion**: `GET /documents` should list uploaded files with chunk counts
 4. **Test queries**: Send test questions via `POST /chat`
 5. **Monitor**: Check LangSmith traces for latency and errors

@@ -51,7 +51,7 @@ async def test_run_telemetry_emits_stage_and_summary_records(
     with caplog.at_level(logging.INFO):
         response = await api_client.post(
             "/chat/stream",
-            data=make_chat_payload(valid_academic_message),
+            json=make_chat_payload(valid_academic_message),
         )
 
     assert response.status_code == 200
@@ -85,7 +85,7 @@ async def test_run_telemetry_marks_failed_runs(
     with caplog.at_level(logging.INFO):
         response = await api_client.post(
             "/chat/stream",
-            data=make_chat_payload(valid_academic_message),
+            json=make_chat_payload(valid_academic_message),
         )
 
     assert response.status_code == 200

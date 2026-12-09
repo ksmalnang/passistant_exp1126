@@ -40,7 +40,7 @@ def _verify_webhook_secret(
         )
 
 
-router = APIRouter()
+router = APIRouter(tags=["Telegram"])
 
 
 @lru_cache

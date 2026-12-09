@@ -45,7 +45,7 @@ flowchart TB
 
 Chat accepts text only across REST, SSE, WebSocket, CLI, and Telegram. Personal
 student record lookup is unavailable. Document OCR and indexing run separately
-through `POST /upload`, outside the chat workflow.
+through `POST /documents`, outside the chat workflow.
 
 Empty retrieval ends the turn with a fallback reply. Workflow errors end the
 run with a client-safe message and a failed status.

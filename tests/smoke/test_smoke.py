@@ -29,7 +29,7 @@ async def test_smoke_001_application_startup_exposes_api(live_server_url: str) -
     assert response.status_code == 200
     schema = response.json()
     assert schema["info"]["version"]
-    for path in ("/chat", "/chat/stream", "/upload", "/health"):
+    for path in ("/chat", "/chat/stream", "/documents", "/health"):
         assert path in schema["paths"]
 
 
@@ -66,7 +66,7 @@ async def test_smoke_003_basic_chat_turn(
     async with httpx.AsyncClient(base_url=live_server_url) as client:
         response = await client.post(
             "/chat",
-            data=make_chat_payload(valid_academic_message, thread_id="smoke-thread"),
+            json=make_chat_payload(valid_academic_message, thread_id="smoke-thread"),
         )
 
     assert response.status_code == 200
@@ -84,7 +84,7 @@ async def test_smoke_004_input_guard_blocks_injection(
     async with httpx.AsyncClient(base_url=live_server_url) as client:
         response = await client.post(
             "/chat",
-            data=make_chat_payload(prompt_injection_message),
+            json=make_chat_payload(prompt_injection_message),
         )
 
     assert response.status_code == 400
@@ -95,13 +95,15 @@ async def test_smoke_004_input_guard_blocks_injection(
 async def test_smoke_005_upload_returns_document_status(
     live_server_url: str,
     documents_backend: FakeDocumentProcessor,
+    admin_headers: dict[str, str],
     sample_pdf_bytes: bytes,
 ) -> None:
     """A small valid PDF is accepted and reported with an identifier and status."""
     async with httpx.AsyncClient(base_url=live_server_url, timeout=30.0) as client:
         response = await client.post(
-            "/upload",
+            "/documents",
             files=[make_upload("smoke-policy.pdf", sample_pdf_bytes, "application/pdf")],
+            headers=admin_headers,
         )
 
     assert response.status_code == 201
@@ -128,7 +130,7 @@ async def test_smoke_006_rate_limit_rejects_and_recovers(
 
     async with httpx.AsyncClient(base_url=live_server_url) as client:
         statuses = [
-            (await client.post("/chat", data=payload)).status_code for _ in range(limit + 1)
+            (await client.post("/chat", json=payload)).status_code for _ in range(limit + 1)
         ]
 
         assert statuses.count(200) == limit
@@ -137,6 +139,6 @@ async def test_smoke_006_rate_limit_rejects_and_recovers(
 
         fake_clock.advance(RATE_LIMIT_WINDOW_SECONDS + 1)
 
-        recovered = await client.post("/chat", data=payload)
+        recovered = await client.post("/chat", json=payload)
 
     assert recovered.status_code == 200

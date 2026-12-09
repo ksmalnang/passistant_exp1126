@@ -40,7 +40,7 @@ from src.utils.tools.document import sanitize_filename
 from src.utils.tools.ocr import PDF_MIME_TYPE, SUPPORTED_MIME_TYPES, GLMOCRTool
 
 logger = logging.getLogger(__name__)
-router = APIRouter()
+router = APIRouter(tags=["Documents"])
 
 PDF_MIME_ALIASES = {"application/x-pdf", "application/acrobat"}
 UPLOAD_CHUNK_SIZE = 64 * 1024
@@ -55,16 +55,15 @@ EXTENSION_MIME_TYPES = {
 REINDEX_FAILURE_MESSAGE = "Reindex failed."
 REINDEX_JOB_FAILURE_MESSAGE = "Reindex job failed."
 
+ADMIN_ERROR_RESPONSES: dict[int | str, dict[str, Any]] = {
+    403: {"model": ErrorResponse, "description": "Missing or invalid admin key."},
+    429: {"model": ErrorResponse, "description": "Rate limit exceeded."},
+}
+
 UPLOAD_ERROR_RESPONSES: dict[int | str, dict[str, Any]] = {
     400: {"model": ErrorResponse, "description": "Empty file or upload batch limit exceeded."},
     413: {"model": ErrorResponse, "description": "A file exceeds the size limit."},
     415: {"model": ErrorResponse, "description": "A file has an unsupported type."},
-}
-
-REINDEX_ERROR_RESPONSES: dict[int | str, dict[str, Any]] = {
-    403: {"model": ErrorResponse, "description": "Missing or invalid admin key."},
-    404: {"model": ErrorResponse, "description": "No OCR cache for the document."},
-    409: {"model": ErrorResponse, "description": "The document is locked."},
 }
 
 
@@ -203,7 +202,7 @@ def require_admin_key(
     if not expected:
         raise HTTPException(
             status.HTTP_403_FORBIDDEN,
-            "Reindexing is disabled: ADMIN_API_KEY is not configured.",
+            "Admin operations are disabled: ADMIN_API_KEY is not configured.",
         )
     if not x_admin_key or not secrets.compare_digest(x_admin_key, expected):
         raise HTTPException(
@@ -212,24 +211,11 @@ def require_admin_key(
         )
 
 
-# Reindex endpoints are admin-only and share the chat rate limiter.
+# Document mutations and reindex operations require X-Admin-Key and share the rate limiter.
 admin_router = APIRouter(
     dependencies=[Depends(require_admin_key), Depends(enforce_rate_limit)],
-    responses=REINDEX_ERROR_RESPONSES,
+    responses=ADMIN_ERROR_RESPONSES,
 )
-
-
-@router.post(
-    "/upload",
-    status_code=status.HTTP_201_CREATED,
-    summary="Upload and ingest documents",
-    responses=UPLOAD_ERROR_RESPONSES,
-)
-async def upload_documents(
-    files: Annotated[list[UploadFile], Depends(validate_document_upload_files)],
-) -> list[DocumentIngestionResponse]:
-    """Run OCR on the files and store the vectors in the retrieval index."""
-    return await handle_knowledge_base_ingestion(files)
 
 
 # Plain `def` on purpose: the vector store client is synchronous, so FastAPI
@@ -241,16 +227,29 @@ def list_documents() -> list[DocumentListItem]:
     return [DocumentListItem.model_validate(entry) for entry in entries]
 
 
-@router.delete(
-    "/documents/by-filename/{filename:path}",
-    summary="Delete an ingested document by filename",
+@admin_router.post(
+    "/documents",
+    status_code=status.HTTP_201_CREATED,
+    summary="Upload and ingest documents",
+    responses=UPLOAD_ERROR_RESPONSES,
+)
+async def upload_documents(
+    files: Annotated[list[UploadFile], Depends(validate_document_upload_files)],
+) -> list[DocumentIngestionResponse]:
+    """Run OCR on the files and store the vectors in the retrieval index."""
+    return await handle_knowledge_base_ingestion(files)
+
+
+@admin_router.delete(
+    "/documents",
+    summary="Delete ingested documents by filename",
     responses={
         404: {"model": ErrorResponse, "description": "No document with that filename."},
         409: {"model": ErrorResponse, "description": "The document is locked."},
     },
 )
 def delete_document_by_filename(
-    filename: str,
+    filename: Annotated[str, Query(min_length=1, description="Exact filename to delete.")],
     keep_files: Annotated[
         bool,
         Query(description="Keep the OCR cache and raw file; only remove vectors."),
@@ -273,8 +272,46 @@ def delete_document_by_filename(
 
 
 @admin_router.post(
+    "/documents/reindex",
+    summary="Reindex every cached document with a filename",
+    responses={
+        404: {"model": ErrorResponse, "description": "No OCR cache for that filename."},
+        409: {"model": ErrorResponse, "description": "The document is locked."},
+    },
+)
+async def reindex_documents_by_filename(
+    filename: Annotated[str, Query(min_length=1, description="Exact filename to reindex.")],
+    rebuild_text: Annotated[bool, Query()] = False,
+) -> list[ReindexDocumentResult]:
+    """Reindex all OCR cache entries that carry the given filename."""
+    try:
+        results = await get_reindex_service().reindex_by_filename(
+            filename,
+            rebuild_text=rebuild_text,
+        )
+    except NoOCRCacheError as exc:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from exc
+    except DocumentLockedError as exc:
+        raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
+    return [
+        ReindexDocumentResult.model_validate(
+            {
+                **result.to_dict(),
+                "error": _safe_reindex_error(result.status, result.error),
+            }
+        )
+        for result in results
+    ]
+
+
+@admin_router.post(
     "/documents/{document_id}/reindex",
     summary="Reindex one document from its OCR cache",
+    responses={
+        404: {"model": ErrorResponse, "description": "No OCR cache for the document."},
+        409: {"model": ErrorResponse, "description": "The document is locked."},
+        500: {"model": ErrorResponse, "description": "Reindex failed."},
+    },
 )
 async def reindex_document(
     document_id: str,
@@ -304,38 +341,12 @@ async def reindex_document(
 
 
 @admin_router.post(
-    "/documents/reindex/by-filename/{filename:path}",
-    summary="Reindex every cached document with a filename",
-)
-async def reindex_documents_by_filename(
-    filename: str,
-    rebuild_text: Annotated[bool, Query()] = False,
-) -> list[ReindexDocumentResult]:
-    """Reindex all OCR cache entries that carry the given filename."""
-    try:
-        results = await get_reindex_service().reindex_by_filename(
-            filename,
-            rebuild_text=rebuild_text,
-        )
-    except NoOCRCacheError as exc:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from exc
-    except DocumentLockedError as exc:
-        raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
-    return [
-        ReindexDocumentResult.model_validate(
-            {
-                **result.to_dict(),
-                "error": _safe_reindex_error(result.status, result.error),
-            }
-        )
-        for result in results
-    ]
-
-
-@admin_router.post(
     "/documents/reindex-jobs",
     status_code=status.HTTP_202_ACCEPTED,
     summary="Queue a bulk reindex job",
+    responses={
+        409: {"model": ErrorResponse, "description": "Another bulk reindex job is active."},
+    },
 )
 async def create_reindex_job(
     payload: ReindexJobCreateRequest,
@@ -365,6 +376,9 @@ async def create_reindex_job(
 @admin_router.get(
     "/documents/reindex-jobs/{job_id}",
     summary="Get bulk reindex job status",
+    responses={
+        404: {"model": ErrorResponse, "description": "Unknown reindex job."},
+    },
 )
 async def get_reindex_job(job_id: str) -> ReindexJobStatusResponse:
     """Return the current state of a bulk reindex job."""
@@ -380,6 +394,10 @@ async def get_reindex_job(job_id: str) -> ReindexJobStatusResponse:
 @admin_router.delete(
     "/documents/reindex-jobs/{job_id}",
     summary="Cancel a bulk reindex job",
+    responses={
+        404: {"model": ErrorResponse, "description": "Unknown reindex job."},
+        409: {"model": ErrorResponse, "description": "The job is already finished."},
+    },
 )
 async def cancel_reindex_job(job_id: str) -> ReindexJobStatusResponse:
     """Request cancellation; the job stops after the current document."""

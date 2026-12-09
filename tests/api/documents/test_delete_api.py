@@ -1,4 +1,4 @@
-"""HTTP tests for DELETE /documents/by-filename with cache and file cleanup."""
+"""HTTP tests for DELETE /documents with cache and file cleanup."""
 
 from __future__ import annotations
 
@@ -89,16 +89,35 @@ def delete_backend(
     )
 
 
+async def test_delete_requires_admin_key(
+    api_client: httpx.AsyncClient,
+    delete_backend: DeleteBackend,
+    admin_headers: dict[str, str],
+) -> None:
+    del admin_headers
+    delete_backend.vector_store.document_ids = {"doc-1"}
+
+    response = await api_client.delete("/documents", params={"filename": "handbook.pdf"})
+
+    assert response.status_code == 403
+    assert delete_backend.vector_store.deleted == []
+
+
 async def test_delete_removes_chunks_cache_and_raw_file(
     api_client: httpx.AsyncClient,
     delete_backend: DeleteBackend,
+    admin_headers: dict[str, str],
 ) -> None:
     seed_ocr_cache(delete_backend.cache, document_id="doc-1", filename="handbook.pdf")
     raw_file = delete_backend.raw_dir / "doc-1.pdf"
     raw_file.write_bytes(b"%PDF raw")
     delete_backend.vector_store.document_ids = {"doc-1"}
 
-    response = await api_client.delete("/documents/by-filename/handbook.pdf")
+    response = await api_client.delete(
+        "/documents",
+        params={"filename": "handbook.pdf"},
+        headers=admin_headers,
+    )
 
     assert response.status_code == 200
     assert response.json()["document_id"] == "doc-1"
@@ -114,6 +133,7 @@ async def test_delete_removes_chunks_cache_and_raw_file(
 async def test_delete_keep_files_allows_later_full_delete(
     api_client: httpx.AsyncClient,
     delete_backend: DeleteBackend,
+    admin_headers: dict[str, str],
     with_ocr_cache: bool,
 ) -> None:
     if with_ocr_cache:
@@ -123,8 +143,9 @@ async def test_delete_keep_files_allows_later_full_delete(
     delete_backend.vector_store.document_ids = {"doc-1"}
 
     response = await api_client.delete(
-        "/documents/by-filename/handbook.pdf",
-        params={"keep_files": "true"},
+        "/documents",
+        params={"filename": "handbook.pdf", "keep_files": "true"},
+        headers=admin_headers,
     )
 
     assert response.status_code == 200
@@ -134,7 +155,11 @@ async def test_delete_keep_files_allows_later_full_delete(
     assert raw_file.exists() is True
     assert "search:" in delete_backend.recording.prefixes
 
-    full_delete = await api_client.delete("/documents/by-filename/handbook.pdf")
+    full_delete = await api_client.delete(
+        "/documents",
+        params={"filename": "handbook.pdf"},
+        headers=admin_headers,
+    )
 
     assert full_delete.status_code == 200
     assert not delete_backend.cache.exists("doc-1")
@@ -144,6 +169,7 @@ async def test_delete_keep_files_allows_later_full_delete(
 async def test_graph_outage_does_not_interrupt_delete_cleanup(
     api_client: httpx.AsyncClient,
     delete_backend: DeleteBackend,
+    admin_headers: dict[str, str],
 ) -> None:
     seed_ocr_cache(delete_backend.cache, document_id="doc-1", filename="handbook.pdf")
     raw_file = delete_backend.raw_dir / "doc-1.pdf"
@@ -151,7 +177,11 @@ async def test_graph_outage_does_not_interrupt_delete_cleanup(
     delete_backend.vector_store.document_ids = {"doc-1"}
     delete_backend.graph_indexer.delete_document.side_effect = ConnectionError("Neo4j offline")
 
-    response = await api_client.delete("/documents/by-filename/handbook.pdf")
+    response = await api_client.delete(
+        "/documents",
+        params={"filename": "handbook.pdf"},
+        headers=admin_headers,
+    )
 
     assert response.status_code == 200
     assert delete_backend.vector_store.deleted == ["doc-1"]
@@ -163,8 +193,13 @@ async def test_graph_outage_does_not_interrupt_delete_cleanup(
 async def test_delete_without_chunks_returns_404(
     api_client: httpx.AsyncClient,
     delete_backend: DeleteBackend,
+    admin_headers: dict[str, str],
 ) -> None:
-    response = await api_client.delete("/documents/by-filename/absent.pdf")
+    response = await api_client.delete(
+        "/documents",
+        params={"filename": "absent.pdf"},
+        headers=admin_headers,
+    )
 
     assert response.status_code == 404
     assert delete_backend.vector_store.deleted == []
@@ -173,13 +208,18 @@ async def test_delete_without_chunks_returns_404(
 async def test_delete_locked_document_returns_409(
     api_client: httpx.AsyncClient,
     delete_backend: DeleteBackend,
+    admin_headers: dict[str, str],
 ) -> None:
     seed_ocr_cache(delete_backend.cache, document_id="doc-1", filename="handbook.pdf")
     delete_backend.vector_store.document_ids = {"doc-1"}
 
     with delete_backend.locks.hold("doc-1") as acquired:
         assert acquired is True
-        response = await api_client.delete("/documents/by-filename/handbook.pdf")
+        response = await api_client.delete(
+            "/documents",
+            params={"filename": "handbook.pdf"},
+            headers=admin_headers,
+        )
 
     assert response.status_code == 409
     assert delete_backend.vector_store.deleted == []

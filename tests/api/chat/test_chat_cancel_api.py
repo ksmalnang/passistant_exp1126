@@ -35,7 +35,7 @@ def _post(client, path="/chat/stream"):
     return asyncio.create_task(
         client.post(
             path,
-            data=make_chat_payload(MESSAGE, thread_id=THREAD),
+            json=make_chat_payload(MESSAGE, thread_id=THREAD),
         )
     )
 
@@ -82,7 +82,7 @@ async def test_cancel_plain_chat_returns_409_and_next_turn_succeeds(api_client, 
     assert "cancelled" in original.json()["detail"]
     assert slow_agent.cleaned.is_set()
     assert slow_agent.cancel_count == 1
-    next_turn = await api_client.post("/chat", data=make_chat_payload(MESSAGE, thread_id=THREAD))
+    next_turn = await api_client.post("/chat", json=make_chat_payload(MESSAGE, thread_id=THREAD))
     assert next_turn.status_code == 200
     assert next_turn.json()["response"] == "Jawaban selesai."
     assert chat_service._active_runs[THREAD].run_id != run.run_id
@@ -138,7 +138,7 @@ async def test_stop_finished_run_returns_its_actual_status(api_client, slow_agen
     slow_agent.release.set()
     if failed:
         slow_agent.final_state.error = "test failure"
-    await api_client.post("/chat", data=make_chat_payload(MESSAGE, thread_id=THREAD))
+    await api_client.post("/chat", json=make_chat_payload(MESSAGE, thread_id=THREAD))
     run = chat_service._active_runs[THREAD]
     events_before = list(run.events)
 
@@ -191,7 +191,7 @@ async def test_cancel_finishes_all_subscribers_and_replay_does_not_restart(api_c
     assert all(tail[-1].event_type == "run.cancelled" for tail in tails)
     replay = await api_client.post(
         "/chat/stream",
-        data=make_chat_payload(MESSAGE, thread_id=THREAD),
+        json=make_chat_payload(MESSAGE, thread_id=THREAD),
         headers={"Last-Event-ID": started.event_id},
     )
     assert parse_sse_frames(replay.text)[-1]["event"] == "run.cancelled"
@@ -280,7 +280,7 @@ async def test_stop_only_targets_the_requested_thread(api_client, chat_backend):
     second = asyncio.create_task(
         api_client.post(
             "/chat/stream",
-            data=make_chat_payload(MESSAGE, thread_id="other-thread"),
+            json=make_chat_payload(MESSAGE, thread_id="other-thread"),
         )
     )
     try:

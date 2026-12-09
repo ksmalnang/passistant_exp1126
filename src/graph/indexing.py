@@ -67,6 +67,9 @@ class GraphChunkIndexer:
     def delete_document(self, document_id: str) -> None:
         self._store.delete_document(document_id)
 
+    def delete_chunk(self, chunk_id: str) -> None:
+        self._store.delete_chunk(chunk_id)
+
     def close(self) -> None:
         self._store.close()
 

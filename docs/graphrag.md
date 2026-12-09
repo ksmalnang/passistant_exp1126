@@ -42,9 +42,12 @@ chunks; graph edges are never passed to the generator as standalone facts.
 `NEO4J_PASSWORD` is configured, independently of `GRAPH_RAG_ENABLED`. Disabling
 graph expansion during retrieval no longer stops graph maintenance.
 
-- Upload and OCR-cache reindex mirror the successfully written Qdrant chunks to
-  Neo4j, preserving the exact `chunk_id` and source page. Schema constraints are
-  initialized automatically; an initial manual build is unnecessary.
+- Upload, OCR-cache reindex, and document-scoped chunk CRUD (`POST`, `PATCH`,
+  `DELETE /documents/{document_id}/chunks...`) mirror the successfully written
+  Qdrant chunks to Neo4j, preserving the exact `chunk_id` and source page.
+  Deleting the last chunk of a document removes its `Document` node as well.
+  Schema constraints are initialized automatically; an initial manual build is
+  unnecessary.
 - Document deletion removes the corresponding graph chunks, their sourced
   entity relationships, and orphan entities, including with `keep_files=true`.
 - While the FastAPI server is running, a background pass starts at startup and

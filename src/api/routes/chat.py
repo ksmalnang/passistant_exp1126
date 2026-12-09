@@ -6,15 +6,14 @@ from typing import Annotated, Any
 from fastapi import (
     APIRouter,
     Depends,
-    Form,
     Header,
     HTTPException,
     Query,
-    Request,
     status,
 )
 from fastapi.responses import StreamingResponse
 
+from src.api.helpers import enforce_rate_limit
 from src.api.models import (
     ChatCancelResponse,
     ChatInput,
@@ -39,17 +38,7 @@ ERROR_RESPONSES: dict[int | str, dict[str, Any]] = {
     429: {"model": ErrorResponse, "description": "Rate limit exceeded."},
 }
 
-
-def _enforce_rate_limit(request: Request) -> None:
-    client = request.client.host if request.client else "unknown"
-    if not request.app.state.rate_limiter.allow(client):
-        raise HTTPException(
-            status.HTTP_429_TOO_MANY_REQUESTS,
-            "Rate limit exceeded. Please try again later.",
-        )
-
-
-router = APIRouter()
+router = APIRouter(tags=["Chat"])
 
 
 def _validate_message(message: str) -> str:
@@ -59,10 +48,8 @@ def _validate_message(message: str) -> str:
     return result.sanitized or message.strip()
 
 
-async def _chat_input(
-    data: Annotated[ChatInput, Form()],
-) -> ChatInput:
-    """Parse the form and run the input guard once, for non-streaming chat."""
+async def _chat_input(data: ChatInput) -> ChatInput:
+    """Validate the JSON chat payload with the input guard."""
     return ChatInput(
         message=_validate_message(data.message),
         thread_id=data.thread_id,
@@ -90,7 +77,7 @@ def _sse(events: AsyncIterator[Any]) -> StreamingResponse:
 @router.post(
     "/chat",
     summary="Send a chat message",
-    dependencies=[Depends(_enforce_rate_limit)],
+    dependencies=[Depends(enforce_rate_limit)],
     responses={
         **ERROR_RESPONSES,
         409: {
@@ -115,11 +102,11 @@ async def chat(data: ChatInputDep) -> ChatResponse:
 @router.post(
     "/chat/stream",
     summary="Stream a chat message",
-    dependencies=[Depends(_enforce_rate_limit)],
+    dependencies=[Depends(enforce_rate_limit)],
     responses=ERROR_RESPONSES,
 )
 async def chat_stream(
-    data: Annotated[ChatStreamInput, Form()],
+    data: ChatStreamInput,
     last_event_id_header: Annotated[str | None, Header(alias="Last-Event-ID")] = None,
     last_event_id_query: Annotated[str | None, Query(alias="last_event_id")] = None,
 ) -> StreamingResponse:

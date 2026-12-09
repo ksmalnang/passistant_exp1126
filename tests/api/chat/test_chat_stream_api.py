@@ -59,7 +59,7 @@ async def test_api_09_chat_stream_emits_ordered_sse_events(
     """Streaming emits ordered run/delta events, then a single terminal event."""
     response = await api_client.post(
         "/chat/stream",
-        data=make_chat_payload(valid_academic_message),
+        json=make_chat_payload(valid_academic_message),
     )
 
     assert response.status_code == 200
@@ -93,7 +93,7 @@ async def test_api_09_chat_stream_emits_ordered_sse_events(
     )
     failed_response = await api_client.post(
         "/chat/stream",
-        data=make_chat_payload(valid_academic_message),
+        json=make_chat_payload(valid_academic_message),
     )
 
     assert failed_response.status_code == 200
@@ -140,7 +140,7 @@ async def test_api_10_streamed_tokens_are_masked_before_reaching_the_client(
 
     response = await api_client.post(
         "/chat/stream",
-        data=make_chat_payload(valid_academic_message),
+        json=make_chat_payload(valid_academic_message),
     )
 
     frames = parse_sse_frames(response.text)
@@ -172,7 +172,7 @@ async def test_stream_status_excludes_internal_workflow_payload(
     ]
     chat_backend.agent_factory = lambda _: agent
 
-    response = await api_client.post("/chat/stream", data={"message": valid_academic_message})
+    response = await api_client.post("/chat/stream", json={"message": valid_academic_message})
 
     frames = parse_sse_frames(response.text)
     assert next(frame["data"]["meta"] for frame in frames if frame["event"] == "run.status") == {
@@ -219,7 +219,7 @@ async def test_chat_publishes_only_the_edited_answer_and_safe_citation(
         thread_id, app_factory=lambda checkpointer: compile_app(checkpointer, nodes)
     )
 
-    response = await api_client.post(path, data={"message": valid_academic_message})
+    response = await api_client.post(path, json={"message": valid_academic_message})
 
     assert response.status_code == 200
     answer = "Syaratnya 144 SKS [1]."
@@ -241,11 +241,11 @@ async def test_stale_cursor_does_not_replay_a_different_run(
     api_client, scripted_backend, valid_academic_message
 ) -> None:
     request = make_chat_payload(valid_academic_message, thread_id="resume-thread")
-    first = parse_sse_frames((await api_client.post("/chat/stream", data=request)).text)
-    second = parse_sse_frames((await api_client.post("/chat/stream", data=request)).text)
+    first = parse_sse_frames((await api_client.post("/chat/stream", json=request)).text)
+    second = parse_sse_frames((await api_client.post("/chat/stream", json=request)).text)
 
     response = await api_client.post(
-        "/chat/stream", data=request, headers={"Last-Event-ID": first[0]["id"]}
+        "/chat/stream", json=request, headers={"Last-Event-ID": first[0]["id"]}
     )
 
     assert first[0]["payload"]["run_id"] != second[0]["payload"]["run_id"]
@@ -261,7 +261,7 @@ async def test_invalid_cursor_does_not_start_chat(
 ) -> None:
     response = await api_client.post(
         "/chat/stream",
-        data=make_chat_payload(valid_academic_message, thread_id="unknown-thread"),
+        json=make_chat_payload(valid_academic_message, thread_id="unknown-thread"),
         headers={"Last-Event-ID": cursor},
     )
 
@@ -289,7 +289,7 @@ async def test_retrieval_failure_returns_a_safe_error(
         app_factory=lambda checkpointer: compile_app(checkpointer=checkpointer, nodes=nodes),
     )
 
-    response = await api_client.post(path, data={"message": valid_academic_message})
+    response = await api_client.post(path, json={"message": valid_academic_message})
 
     assert "private Qdrant connection detail" not in response.text
     if path == "/chat/stream":
@@ -308,19 +308,19 @@ async def test_stream_resume_allows_omitting_message_while_new_stream_requires_i
     scripted_backend: ChatBackend,
     valid_academic_message: str,
 ) -> None:
-    missing_message = await api_client.post("/chat/stream", data={"thread_id": "resume-no-msg"})
+    missing_message = await api_client.post("/chat/stream", json={"thread_id": "resume-no-msg"})
     assert missing_message.status_code == 422
 
     first = await api_client.post(
         "/chat/stream",
-        data=make_chat_payload(valid_academic_message, thread_id="resume-no-msg"),
+        json=make_chat_payload(valid_academic_message, thread_id="resume-no-msg"),
     )
     first_frames = parse_sse_frames(first.text)
     cursor = first_frames[0]["id"]
 
     resumed = await api_client.post(
         "/chat/stream",
-        data={"thread_id": "resume-no-msg"},
+        json={"thread_id": "resume-no-msg"},
         headers={"Last-Event-ID": cursor},
     )
     assert resumed.status_code == 200
@@ -345,7 +345,7 @@ async def test_concurrent_different_message_on_same_thread_conflicts(
     first = asyncio.create_task(
         api_client.post(
             "/chat/stream",
-            data=make_chat_payload("Pertanyaan pertama?", thread_id=thread_id),
+            json=make_chat_payload("Pertanyaan pertama?", thread_id=thread_id),
         )
     )
     try:
@@ -353,13 +353,13 @@ async def test_concurrent_different_message_on_same_thread_conflicts(
 
         conflict_chat = await api_client.post(
             "/chat",
-            data=make_chat_payload("Pertanyaan berbeda?", thread_id=thread_id),
+            json=make_chat_payload("Pertanyaan berbeda?", thread_id=thread_id),
         )
         assert conflict_chat.status_code == 409
 
         conflict_stream = await api_client.post(
             "/chat/stream",
-            data=make_chat_payload("Pertanyaan berbeda lagi?", thread_id=thread_id),
+            json=make_chat_payload("Pertanyaan berbeda lagi?", thread_id=thread_id),
         )
         frames = parse_sse_frames(conflict_stream.text)
         assert [frame["event"] for frame in frames] == ["run.failed"]

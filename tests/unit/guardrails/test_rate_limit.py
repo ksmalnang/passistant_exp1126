@@ -29,3 +29,21 @@ def test_unit_011_rate_limiter_enforces_limit_and_resets_window(fake_clock: Fake
     # At the window edge the oldest events expire and the client is allowed again.
     fake_clock.advance(0.001)
     assert limiter.allow(client_a) is True
+
+
+def test_rate_limiter_reports_retry_after_and_prunes_expired_clients(
+    fake_clock: FakeClock,
+) -> None:
+    """Blocked calls return positive Retry-After and expired client keys are evicted."""
+    limiter = InMemoryRateLimiter(limit=1, window_seconds=60)
+
+    assert limiter.check("198.51.100.1") == (True, 0)
+    fake_clock.advance(15.2)
+    allowed, retry_after = limiter.check("198.51.100.1")
+    assert allowed is False
+    assert retry_after == 45
+
+    fake_clock.advance(50.0)
+    removed = limiter.prune()
+    assert removed == 1
+    assert "198.51.100.1" not in limiter._events

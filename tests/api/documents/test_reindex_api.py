@@ -23,7 +23,7 @@ ADMIN_HEADERS = {"X-Admin-Key": ADMIN_KEY}
 
 REINDEX_ENDPOINTS = [
     ("post", "/documents/doc-1/reindex", {}),
-    ("post", "/documents/reindex/by-filename/handbook.pdf", {}),
+    ("post", "/documents/reindex", {"params": {"filename": "handbook.pdf"}}),
     ("post", "/documents/reindex-jobs", {"json": {}}),
     ("get", "/documents/reindex-jobs/job-1", {}),
     ("delete", "/documents/reindex-jobs/job-1", {}),
@@ -236,7 +236,8 @@ async def test_reindex_by_filename_returns_all_matches(
     seed_ocr_cache(reindex_backend.cache, document_id="doc-2", filename="shared.pdf")
 
     response = await api_client.post(
-        "/documents/reindex/by-filename/shared.pdf",
+        "/documents/reindex",
+        params={"filename": "shared.pdf"},
         headers=ADMIN_HEADERS,
     )
 
@@ -251,7 +252,8 @@ async def test_reindex_by_filename_missing_returns_404(
     reindex_backend: ReindexBackend,
 ) -> None:
     response = await api_client.post(
-        "/documents/reindex/by-filename/absent.pdf",
+        "/documents/reindex",
+        params={"filename": "absent.pdf"},
         headers=ADMIN_HEADERS,
     )
 
@@ -266,7 +268,8 @@ async def test_reindex_by_filename_sanitizes_internal_error(
     reindex_backend.indexer.fail_for.add("doc-bad")
 
     response = await api_client.post(
-        "/documents/reindex/by-filename/broken.pdf",
+        "/documents/reindex",
+        params={"filename": "broken.pdf"},
         headers=ADMIN_HEADERS,
     )
 

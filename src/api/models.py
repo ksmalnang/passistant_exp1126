@@ -4,13 +4,13 @@ import uuid
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from src.utils.state import Citation
 
 
 class ChatInput(BaseModel):
-    """Text-only chat turn parsed from form data."""
+    """Text-only chat turn parsed from JSON."""
 
     message: str = Field(min_length=1)
     thread_id: str | None = None
@@ -19,7 +19,7 @@ class ChatInput(BaseModel):
 
 
 class ChatStreamInput(BaseModel):
-    """Chat stream request form data; message may be omitted when resuming a run."""
+    """Chat stream request body; message may be omitted when resuming a run."""
 
     message: str | None = None
     thread_id: str | None = None
@@ -210,3 +210,128 @@ class ReindexJobStatusResponse(BaseModel):
     finished_at: str | None = None
     error: str | None = None
     results: list[ReindexDocumentResult] = Field(default_factory=list)
+
+
+class ChunkResponse(BaseModel):
+    """Single indexed chunk belonging to a document."""
+
+    chunk_id: str
+    document_id: str
+    filename: str
+    doc_title: str | None = None
+    document_type: str | None = None
+    text: str
+    chunk_index: int | None = None
+    pages: list[int] = Field(default_factory=list)
+    source_locations: list[dict[str, Any]] = Field(default_factory=list)
+    breadcrumb: str | None = None
+    token_count: int | None = None
+    start_char: int | None = None
+    end_char: int | None = None
+
+
+class DocumentChunkListResponse(BaseModel):
+    """Paginated list of chunks for one indexed document."""
+
+    document_id: str
+    filename: str
+    doc_title: str | None = None
+    document_type: str | None = None
+    total: int
+    limit: int
+    offset: int
+    chunks: list[ChunkResponse] = Field(default_factory=list)
+
+
+class ChunkCreateRequest(BaseModel):
+    """Request body to create a new chunk for an existing indexed document."""
+
+    text: str = Field(min_length=1, description="Chunk text content")
+    pages: list[int] | None = Field(
+        default=None,
+        description="One-based page numbers (defaults to [1])",
+    )
+    breadcrumb: str | None = Field(
+        default=None,
+        description="Optional section heading breadcrumb",
+    )
+    chunk_index: int | None = Field(
+        default=None,
+        ge=0,
+        description="Optional non-negative position index; appends after max index if omitted",
+    )
+
+    model_config = ConfigDict(extra="forbid")
+
+    @field_validator("text")
+    @classmethod
+    def _validate_text(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("Chunk text must not be empty.")
+        return stripped
+
+    @field_validator("pages")
+    @classmethod
+    def _validate_pages(cls, value: list[int] | None) -> list[int] | None:
+        if value is None:
+            return None
+        if not value:
+            raise ValueError("pages must contain at least one page number.")
+        if any(page < 1 for page in value):
+            raise ValueError("All page numbers must be >= 1.")
+        return sorted(set(value))
+
+    @field_validator("breadcrumb")
+    @classmethod
+    def _validate_breadcrumb(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return value.strip() or None
+
+
+class ChunkUpdateRequest(BaseModel):
+    """Partial update payload (PATCH) for an existing chunk."""
+
+    text: str | None = Field(default=None, description="Updated chunk text")
+    pages: list[int] | None = Field(default=None, description="Updated 1-based page numbers")
+    breadcrumb: str | None = Field(
+        default=None,
+        description="Updated breadcrumb; pass null or empty string to clear",
+    )
+    chunk_index: int | None = Field(
+        default=None,
+        ge=0,
+        description="Updated non-negative chunk index",
+    )
+
+    model_config = ConfigDict(extra="forbid")
+
+    @model_validator(mode="after")
+    def _validate_patch_fields(self) -> "ChunkUpdateRequest":
+        if not self.model_fields_set:
+            raise ValueError("At least one field must be provided for update.")
+        if "text" in self.model_fields_set:
+            if self.text is None or not self.text.strip():
+                raise ValueError("Chunk text must not be empty.")
+            self.text = self.text.strip()
+        if "pages" in self.model_fields_set:
+            if not self.pages:
+                raise ValueError("pages must contain at least one page number.")
+            if any(page < 1 for page in self.pages):
+                raise ValueError("All page numbers must be >= 1.")
+            self.pages = sorted(set(self.pages))
+        if "chunk_index" in self.model_fields_set and self.chunk_index is None:
+            raise ValueError("chunk_index cannot be null.")
+        if "breadcrumb" in self.model_fields_set and self.breadcrumb is not None:
+            self.breadcrumb = self.breadcrumb.strip() or None
+        return self
+
+
+class ChunkDeleteResponse(BaseModel):
+    """Response for deleting a single chunk."""
+
+    success: bool = Field(default=True, description="Whether deletion completed")
+    document_id: str = Field(description="Parent document identifier")
+    chunk_id: str = Field(description="Deleted chunk identifier")
+    remaining_chunks: int = Field(description="Remaining indexed chunks for the document")

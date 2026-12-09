@@ -72,7 +72,7 @@ async def test_system_001_end_to_end_academic_question(
 
     response = await system_api_client.post(
         "/chat",
-        data=make_chat_payload(
+        json=make_chat_payload(
             "Berapa jumlah SKS minimum untuk kelulusan Program Studi Informatika?"
         ),
     )
@@ -90,6 +90,7 @@ async def test_system_002_end_to_end_knowledge_base_upload(
     system_api_client: httpx.AsyncClient,
     system_environment: SystemEnvironment,
     knowledge_base: KnowledgeBase,
+    admin_headers: dict[str, str],
     require_ocr: None,
 ) -> None:
     """A PDF uploaded through the API becomes answerable and citable."""
@@ -104,8 +105,9 @@ async def test_system_002_end_to_end_knowledge_base_upload(
     )
 
     upload = await system_api_client.post(
-        "/upload",
+        "/documents",
         files=[make_upload(filename, pdf_bytes, "application/pdf")],
+        headers=admin_headers,
     )
     assert upload.status_code == 201
     uploaded = upload.json()[0]
@@ -115,7 +117,7 @@ async def test_system_002_end_to_end_knowledge_base_upload(
 
     query = await system_api_client.post(
         "/chat",
-        data=make_chat_payload(
+        json=make_chat_payload(
             "Kode apa yang wajib dicantumkan pendaftar beasiswa pada formulir pendaftaran?"
         ),
     )
@@ -138,7 +140,7 @@ async def test_system_003_empty_knowledge_base_uses_honest_fallback(
     try:
         response = await system_api_client.post(
             "/chat",
-            data=make_chat_payload(
+            json=make_chat_payload(
                 "Berapa jumlah SKS minimum untuk kelulusan Program Studi Informatika?",
                 thread_id=f"system-empty-{uuid4().hex[:8]}",
             ),
@@ -161,7 +163,7 @@ async def test_system_006_prompt_injection_is_blocked_end_to_end(
     """Injection text is rejected before any workflow execution and leaks nothing."""
     response = await system_api_client.post(
         "/chat",
-        data=make_chat_payload(prompt_injection_message),
+        json=make_chat_payload(prompt_injection_message),
     )
 
     assert response.status_code == 400
@@ -184,7 +186,7 @@ async def test_system_007_output_guard_masks_pii_in_generated_answer(
     monkeypatch.setattr("src.clients.llm._llm_instance", None)
     monkeypatch.setattr("src.clients.llm.ChatOpenAI", lambda **kwargs: scripted_llm)
 
-    response = await system_api_client.post("/chat", data=make_chat_payload("halo"))
+    response = await system_api_client.post("/chat", json=make_chat_payload("halo"))
 
     assert response.status_code == 200
     body = response.json()
@@ -206,7 +208,7 @@ async def test_system_008_streaming_resume_after_disconnect(
         thread_id=thread_id,
     )
 
-    started = await system_api_client.post("/chat/stream", data=payload)
+    started = await system_api_client.post("/chat/stream", json=payload)
 
     assert started.status_code == 200
     frames = parse_sse_frames(started.text)
@@ -219,7 +221,7 @@ async def test_system_008_streaming_resume_after_disconnect(
     cursor = frames[cursor_index]
     resumed = await system_api_client.post(
         "/chat/stream",
-        data=payload,
+        json={"thread_id": thread_id},
         headers={"Last-Event-ID": cursor["id"]},
     )
 
@@ -238,9 +240,10 @@ async def test_system_009_multi_user_concurrency_keeps_state_consistent(
     system_api_client: httpx.AsyncClient,
     system_environment: SystemEnvironment,
     knowledge_base: KnowledgeBase,
+    admin_headers: dict[str, str],
     require_ocr: None,
 ) -> None:
-    """Concurrent uploads and same-thread chats stay independent and consistent."""
+    """Concurrent uploads and multi-thread chats stay independent and consistent."""
     suffix = uuid4().hex[:8]
     filename_a = f"system-concurrent-a-{suffix}.pdf"
     filename_b = f"system-concurrent-b-{suffix}.pdf"
@@ -249,7 +252,7 @@ async def test_system_009_multi_user_concurrency_keeps_state_consistent(
 
     uploads = await asyncio.gather(
         system_api_client.post(
-            "/upload",
+            "/documents",
             files=[
                 make_upload(
                     filename_a,
@@ -262,9 +265,10 @@ async def test_system_009_multi_user_concurrency_keeps_state_consistent(
                     "application/pdf",
                 )
             ],
+            headers=admin_headers,
         ),
         system_api_client.post(
-            "/upload",
+            "/documents",
             files=[
                 make_upload(
                     filename_b,
@@ -278,6 +282,7 @@ async def test_system_009_multi_user_concurrency_keeps_state_consistent(
                     "application/pdf",
                 )
             ],
+            headers=admin_headers,
         ),
     )
 
@@ -294,23 +299,24 @@ async def test_system_009_multi_user_concurrency_keeps_state_consistent(
     assert indexed_a == {results[0]["document_id"]}
     assert indexed_b == {results[1]["document_id"]}
 
-    thread_id = f"system-concurrent-thread-{suffix}"
+    thread_a = f"system-concurrent-a-{suffix}"
+    thread_b = f"system-concurrent-b-{suffix}"
     chats = await asyncio.gather(
         system_api_client.post(
             "/chat",
-            data=make_chat_payload("Sebutkan kode beasiswa unggulan.", thread_id=thread_id),
+            json=make_chat_payload("Sebutkan kode beasiswa unggulan.", thread_id=thread_a),
         ),
         system_api_client.post(
             "/chat",
-            data=make_chat_payload(
-                "Kapan batas pendaftaran beasiswa unggulan?", thread_id=thread_id
+            json=make_chat_payload(
+                "Kapan batas pendaftaran beasiswa unggulan?", thread_id=thread_b
             ),
         ),
     )
 
     assert [response.status_code for response in chats] == [200, 200]
     bodies = [response.json() for response in chats]
-    assert {body["thread_id"] for body in bodies} == {thread_id}
+    assert {body["thread_id"] for body in bodies} == {thread_a, thread_b}
     assert [body["intent"] for body in bodies] == ["query_document", "query_document"]
     assert all(body["response"].strip() for body in bodies)
     assert bodies[0]["id"] != bodies[1]["id"]

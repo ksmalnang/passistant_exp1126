@@ -159,14 +159,14 @@ uv run python -m src.telegram_bot.polling
 | Method | Endpoint | Description |
 |--------|----------|-------------|
 | `GET` | `/health` | API and dependency health |
-| `POST` | `/chat` | Text-only chat request |
-| `POST` | `/chat/stream` | Text-only streaming chat (SSE) |
+| `POST` | `/chat` | Text-only chat request (JSON) |
+| `POST` | `/chat/stream` | Text-only streaming chat (SSE, JSON body) |
 | `POST` | `/chat/{thread_id}/cancel` | Stop an HTTP, SSE, or WebSocket chat run |
-| `POST` | `/upload` | Upload and ingest documents into the shared index |
 | `GET` | `/documents` | List ingested documents |
-| `DELETE` | `/documents/by-filename/{filename}` | Delete indexed documents by filename |
+| `POST` | `/documents` | Upload and ingest documents into the shared index (admin key) |
+| `DELETE` | `/documents?filename=...` | Delete indexed documents by filename (admin key) |
+| `POST` | `/documents/reindex?filename=...` | Reindex cached documents by filename (admin key) |
 | `POST` | `/documents/{document_id}/reindex` | Reindex one document from OCR cache (admin key) |
-| `POST` | `/documents/reindex/by-filename/{filename}` | Reindex cached documents by filename (admin key) |
 | `POST` | `/documents/reindex-jobs` | Queue a bulk reindex job (admin key) |
 | `GET` | `/documents/reindex-jobs/{job_id}` | Get bulk reindex job status (admin key) |
 | `DELETE` | `/documents/reindex-jobs/{job_id}` | Cancel a bulk reindex job (admin key) |
@@ -182,7 +182,8 @@ authentication, error handling, and examples.
 
 ```bash
 # Ingest raw academic handbook or syllabus PDFs
-curl -X POST http://localhost:8000/upload \
+curl -X POST http://localhost:8000/documents \
+  -H "X-Admin-Key: $ADMIN_API_KEY" \
   -F "files=@Kurikulum_IF_2021.pdf" \
   -F "files=@Buku_Panduan_Akademik.pdf"
 
@@ -190,7 +191,8 @@ curl -X POST http://localhost:8000/upload \
 curl http://localhost:8000/documents
 
 # Delete a specific document (re-ingest after pipeline changes)
-curl -X DELETE "http://localhost:8000/documents/by-filename/Kurikulum%20IF%202021.pdf"
+curl -X DELETE "http://localhost:8000/documents?filename=Kurikulum%20IF%202021.pdf" \
+  -H "X-Admin-Key: $ADMIN_API_KEY"
 ```
 
 ### OCR cache and reindexing
@@ -207,7 +209,7 @@ curl -X POST "http://localhost:8000/documents/<document_id>/reindex?rebuild_text
   -H "X-Admin-Key: $ADMIN_API_KEY"
 
 # Reindex every cached document with a filename
-curl -X POST "http://localhost:8000/documents/reindex/by-filename/Kurikulum%20IF%202021.pdf" \
+curl -X POST "http://localhost:8000/documents/reindex?filename=Kurikulum%20IF%202021.pdf" \
   -H "X-Admin-Key: $ADMIN_API_KEY"
 
 # Queue a bulk job (document_ids: null reindexes every cached document)
@@ -224,9 +226,9 @@ uv run python scripts/reindex_from_ocr_cache.py --all
 uv run python scripts/reindex_from_ocr_cache.py --filename "Kurikulum IF 2021.pdf" --rebuild-text
 ```
 
-Reindex endpoints require `X-Admin-Key` to match `ADMIN_API_KEY`; when
-`ADMIN_API_KEY` is unset they all return 403. Related settings:
-`OCR_CACHE_ENABLED`, `OCR_CACHE_DIR`, `REINDEX_JOB_TTL_SECONDS`.
+Document mutation and reindex endpoints require `X-Admin-Key` to match
+`ADMIN_API_KEY`; when `ADMIN_API_KEY` is unset they return 403. Related
+settings: `OCR_CACHE_ENABLED`, `OCR_CACHE_DIR`, `REINDEX_JOB_TTL_SECONDS`.
 
 ---
 

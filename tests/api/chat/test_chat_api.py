@@ -32,7 +32,7 @@ async def test_api_01_chat_returns_structured_response(
     valid_academic_message: str,
 ) -> None:
     """A valid academic question returns the answer, thread id, and citations."""
-    response = await api_client.post("/chat", data=make_chat_payload(valid_academic_message))
+    response = await api_client.post("/chat", json=make_chat_payload(valid_academic_message))
 
     assert response.status_code == 200
     body = response.json()
@@ -50,7 +50,7 @@ async def test_api_02_chat_rejects_prompt_injection_before_the_service(
     prompt_injection_message: str,
 ) -> None:
     """Injection attempts return 400 and never reach the chat service."""
-    response = await api_client.post("/chat", data=make_chat_payload(prompt_injection_message))
+    response = await api_client.post("/chat", json=make_chat_payload(prompt_injection_message))
 
     assert response.status_code == 400
     assert "prompt_injection" in response.json()["detail"]
@@ -62,8 +62,8 @@ async def test_api_03_chat_rejects_empty_and_oversized_messages(
     chat_backend: ChatBackend,
 ) -> None:
     """Empty forms fail validation; oversized messages fail the input guard."""
-    empty = await api_client.post("/chat", data=make_chat_payload(""))
-    oversized = await api_client.post("/chat", data=make_chat_payload("x" * 4001))
+    empty = await api_client.post("/chat", json=make_chat_payload(""))
+    oversized = await api_client.post("/chat", json=make_chat_payload("x" * 4001))
 
     assert empty.status_code == 422
     assert oversized.status_code == 400
@@ -80,11 +80,11 @@ async def test_api_04_chat_accepts_thread_id(
 
     first = await api_client.post(
         "/chat",
-        data=make_chat_payload(valid_academic_message, thread_id=thread_id),
+        json=make_chat_payload(valid_academic_message, thread_id=thread_id),
     )
     second = await api_client.post(
         "/chat",
-        data=make_chat_payload(valid_academic_message, thread_id=thread_id),
+        json=make_chat_payload(valid_academic_message, thread_id=thread_id),
     )
 
     assert first.status_code == 200
@@ -125,7 +125,7 @@ async def test_api_10_chat_masks_pii_and_system_prompt_leaks(
     chat_backend.agent_factory = lambda thread_id: LlmBackedChatAgent(
         FakeLLM(pii_draft), session_id=thread_id or "llm-thread-pii"
     )
-    pii_response = await api_client.post("/chat", data=make_chat_payload(valid_academic_message))
+    pii_response = await api_client.post("/chat", json=make_chat_payload(valid_academic_message))
 
     assert pii_response.status_code == 200
     assert email not in pii_response.text
@@ -139,7 +139,7 @@ async def test_api_10_chat_masks_pii_and_system_prompt_leaks(
     chat_backend.agent_factory = lambda thread_id: LlmBackedChatAgent(
         FakeLLM(leak_draft), session_id=thread_id or "llm-thread-leak"
     )
-    leak_response = await api_client.post("/chat", data=make_chat_payload(valid_academic_message))
+    leak_response = await api_client.post("/chat", json=make_chat_payload(valid_academic_message))
 
     assert leak_response.status_code == 200
     leak_body = leak_response.json()

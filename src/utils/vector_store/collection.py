@@ -11,6 +11,7 @@ from qdrant_client.http.models import (
     Filter,
     MatchValue,
     Modifier,
+    PointStruct,
     SparseVectorParams,
     UpdateStatus,
     VectorParams,
@@ -249,6 +250,90 @@ class CollectionOperations:
             ids.extend(point.id for point in points)
             if offset is None:
                 return ids
+
+    def list_document_points(self, document_id: str) -> list[Any]:
+        """Return all Qdrant points (payload only) belonging to a document."""
+        if not self.client.collection_exists(self.collection_name):
+            return []
+        document_filter = Filter(
+            must=[FieldCondition(key="document_id", match=MatchValue(value=document_id))]
+        )
+        points: list[Any] = []
+        offset = None
+        while True:
+            batch, offset = self.client.scroll(
+                collection_name=self.collection_name,
+                scroll_filter=document_filter,
+                limit=100,
+                with_payload=True,
+                with_vectors=False,
+                offset=offset,
+            )
+            points.extend(batch)
+            if offset is None:
+                return points
+
+    def get_document_chunk_points(self, document_id: str, chunk_id: str) -> list[Any]:
+        """Return Qdrant points matching both document_id and chunk_id."""
+        if not self.client.collection_exists(self.collection_name):
+            return []
+        chunk_filter = Filter(
+            must=[
+                FieldCondition(key="document_id", match=MatchValue(value=document_id)),
+                FieldCondition(key="chunk_id", match=MatchValue(value=chunk_id)),
+            ]
+        )
+        points: list[Any] = []
+        offset = None
+        while True:
+            batch, offset = self.client.scroll(
+                collection_name=self.collection_name,
+                scroll_filter=chunk_filter,
+                limit=100,
+                with_payload=True,
+                with_vectors=False,
+                offset=offset,
+            )
+            points.extend(batch)
+            if offset is None:
+                return points
+
+    def upsert_point(self, point: PointStruct) -> None:
+        """Upsert one Qdrant point and wait for completion."""
+        result = self.client.upsert(
+            collection_name=self.collection_name,
+            points=[point],
+            wait=True,
+        )
+        if result.status != UpdateStatus.COMPLETED:
+            raise TimeoutError(f"Qdrant did not complete the upsert ({result.status}).")
+
+    def overwrite_point_payload(
+        self,
+        point_id: ExtendedPointId,
+        payload: dict[str, Any],
+    ) -> None:
+        """Atomically replace a point's payload without modifying its vectors."""
+        result = self.client.overwrite_payload(
+            collection_name=self.collection_name,
+            payload=payload,
+            points=[point_id],
+            wait=True,
+        )
+        if result.status != UpdateStatus.COMPLETED:
+            raise TimeoutError(f"Qdrant did not complete the payload update ({result.status}).")
+
+    def delete_points(self, point_ids: list[ExtendedPointId]) -> None:
+        """Delete Qdrant points by ID and wait for completion."""
+        if not point_ids or not self.client.collection_exists(self.collection_name):
+            return
+        result = self.client.delete(
+            collection_name=self.collection_name,
+            points_selector=point_ids,
+            wait=True,
+        )
+        if result.status != UpdateStatus.COMPLETED:
+            raise TimeoutError(f"Qdrant did not complete the deletion ({result.status}).")
 
     def delete_document_chunks(self, document_id: str) -> None:
         """Delete all Qdrant points associated with the given document ID."""

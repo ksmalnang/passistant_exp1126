@@ -174,7 +174,7 @@ revision's keys. Requests bypass the search cache when Redis cannot read its
 revision. Mutations also remove cache entries scoped to the document ID.
 
 The same invalidation runs when a document is deleted
-(`DELETE /documents/by-filename/{filename}`), which also removes the OCR cache
+(`DELETE /documents?filename=...`), which also removes the OCR cache
 directory and the raw file. Pass `?keep_files=true` to keep the cache and raw
 file while still deleting vectors and cached search results.
 
@@ -283,7 +283,7 @@ API endpoints (all require `X-Admin-Key` and the chat rate limit):
 | Method | Endpoint | Description |
 |--------|----------|-------------|
 | POST | `/documents/{document_id}/reindex` | Reindex one document (404 without cache, 409 when locked) |
-| POST | `/documents/reindex/by-filename/{filename}` | Reindex every cached document with that filename |
+| POST | `/documents/reindex?filename=...` | Reindex every cached document with that filename |
 | POST | `/documents/reindex-jobs` | Queue a bulk job (202 + `Location`; 409 when one is active) |
 | GET | `/documents/reindex-jobs/{job_id}` | Job progress and per-document results |
 | DELETE | `/documents/reindex-jobs/{job_id}` | Request cancellation |

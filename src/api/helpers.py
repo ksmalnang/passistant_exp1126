@@ -23,7 +23,7 @@ def cors_middleware_options(settings: Any | None = None) -> dict[str, Any]:
     return {
         "allow_origins": origins,
         "allow_credentials": bool(origins) and "*" not in origins,
-        "allow_methods": ["GET", "POST", "DELETE", "OPTIONS"],
+        "allow_methods": ["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
         "allow_headers": [
             "Content-Type",
             "Authorization",
@@ -31,17 +31,19 @@ def cors_middleware_options(settings: Any | None = None) -> dict[str, Any]:
             "Last-Event-ID",
             "X-Request-ID",
         ],
-        "expose_headers": ["X-Request-ID", "Location"],
+        "expose_headers": ["X-Request-ID", "Location", "Retry-After"],
     }
 
 
 def enforce_rate_limit(request: Request) -> None:
     """Reject a request when its client exceeds the configured rate limit."""
     client = request.client.host if request.client else "unknown"
-    if not request.app.state.rate_limiter.allow(client):
+    allowed, retry_after = request.app.state.rate_limiter.check(client)
+    if not allowed:
         raise HTTPException(
             status.HTTP_429_TOO_MANY_REQUESTS,
             "Rate limit exceeded. Please try again later.",
+            headers={"Retry-After": str(retry_after)},
         )
 
 

@@ -41,14 +41,16 @@ async def websocket_endpoint(websocket: WebSocket, thread_id: str):
             message = payload["message"]
             last_event_id = payload.get("last_event_id")
 
-            if not websocket.app.state.rate_limiter.allow(
+            allowed, retry_after = websocket.app.state.rate_limiter.check(
                 getattr(getattr(websocket, "client", None), "host", None) or "unknown"
-            ):
+            )
+            if not allowed:
                 await _send_socket_event(
                     websocket,
                     _build_socket_error_event(
                         thread_id=thread_id,
                         message="Rate limit exceeded. Please try again later.",
+                        retry_after=retry_after,
                     ),
                 )
                 continue
@@ -149,8 +151,20 @@ async def _receive_chat_payload(websocket: WebSocket) -> dict[str, Any]:
     return {"message": text}
 
 
-def _build_socket_error_event(thread_id: str, message: str) -> ChatStreamEvent:
+def _build_socket_error_event(
+    thread_id: str,
+    message: str,
+    *,
+    retry_after: int | None = None,
+) -> ChatStreamEvent:
     """Build a typed websocket error event."""
+    data: dict[str, Any] = {
+        "code": "REQUEST_REJECTED",
+        "message": message,
+        "retryable": retry_after is not None,
+    }
+    if retry_after is not None:
+        data["retry_after"] = retry_after
     return ChatStreamEvent(
         event_id=f"rejected:{uuid.uuid4()}",
         event_type="run.failed",
@@ -158,9 +172,5 @@ def _build_socket_error_event(thread_id: str, message: str) -> ChatStreamEvent:
         run_id="rejected",
         timestamp=datetime.now(UTC),
         sequence=0,
-        data={
-            "code": "REQUEST_REJECTED",
-            "message": message,
-            "retryable": False,
-        },
+        data=data,
     )

@@ -149,6 +149,7 @@ class GraphStore:
                     rows=rows,
                     chunk_id=chunk_id,
                 ).consume()
+            self._delete_orphan_entities(transaction)
 
     def clear(self) -> None:
         """Remove every graph node; used only by an explicit rebuild."""

@@ -13,49 +13,61 @@ uv run uvicorn src.api:app --reload --port 8000
 
 ## Conventions and access
 
-- Chat endpoints accept form data (`application/x-www-form-urlencoded` or
-  `multipart/form-data`) with `message` and optional `thread_id`. File attachments
-  and other extra fields are rejected with `422`.
-- Other request and response bodies are JSON unless stated otherwise.
+- Chat endpoints (`POST /chat`, `POST /chat/stream`) accept JSON
+  (`application/json`) with `message` and optional `thread_id`. Extra fields or
+  non-JSON payloads (such as file attachments) are rejected with `422`.
+- Document ingestion (`POST /documents`) accepts `multipart/form-data` with
+  repeated `files` fields. All other request and response bodies are JSON
+  unless stated otherwise.
 - A `thread_id` may be omitted to create a chat session. Reuse the returned ID
   to continue that conversation. Sessions, checkpoints, and replay state are
   process-local. When the registry exceeds `SESSION_MAX_ACTIVE`, it evicts
   the least recently used idle sessions and their checkpoints and replay state.
-- Reindex endpoints require the `X-Admin-Key` header to match
+- Document mutation, chunk mutation, and reindex endpoints (`POST /documents`,
+  `DELETE /documents`, `POST /documents/{document_id}/chunks`,
+  `PATCH /documents/{document_id}/chunks/{chunk_id}`,
+  `DELETE /documents/{document_id}/chunks/{chunk_id}`, and all
+  `/documents/.../reindex*` routes) require the `X-Admin-Key` header to match
   `ADMIN_API_KEY`. They return `403` when the key is missing, invalid, or not
   configured.
 - Telegram webhook requests require Telegram support to be enabled and the
   `X-Telegram-Bot-Api-Secret-Token` header to match
   `TELEGRAM_WEBHOOK_SECRET_TOKEN`.
-- Chat requests and reindex endpoints are rate-limited by client IP. The
-  default is 20 requests per minute (`RATE_LIMIT_PER_MINUTE`). WebSocket
-  messages are checked against the same limiter. Chat cancellation remains
-  available when this limit has been exhausted.
+- Chat requests and admin document endpoints are rate-limited by client IP. The
+  default is 20 requests per minute (`RATE_LIMIT_PER_MINUTE`), and `429`
+  responses include a `Retry-After` header. WebSocket messages are checked
+  against the same limiter. Chat cancellation remains available when this limit
+  has been exhausted.
 - Most errors use FastAPI's standard JSON shape: `{"detail":"..."}`. Chat
   guardrail rejections return `400`; rate limits return `429`.
-- The CORS middleware allows `GET`, `POST`, `DELETE`, and `OPTIONS`, with
+- The CORS middleware allows `GET`, `POST`, `PATCH`, `DELETE`, and `OPTIONS`, with
   `Content-Type`, `Authorization`, `X-Admin-Key`, `Last-Event-ID`, and
-  `X-Request-ID` request headers, and exposes `X-Request-ID` and `Location`.
-  Wildcard origins (`*`) disable `allow_credentials` and are stripped when
-  `APP_ENV=production`. WebSocket handshakes enforce the same allowed-origin
-  policy when an `Origin` header is present.
+  `X-Request-ID` request headers, and exposes `X-Request-ID`, `Location`, and
+  `Retry-After`. Wildcard origins (`*`) disable `allow_credentials` and are
+  stripped when `APP_ENV=production`. WebSocket handshakes enforce the same
+  allowed-origin policy when an `Origin` header is present.
 
 ## Endpoint summary
 
 | Method | Path | Description | Access |
 | --- | --- | --- | --- |
 | `GET` | `/health` | API and dependency health | Public |
-| `POST` | `/chat` | Text-only chat request | Rate-limited |
-| `POST` | `/chat/stream` | Chat response as Server-Sent Events (SSE) | Rate-limited |
+| `POST` | `/chat` | Text-only chat request (JSON) | Rate-limited |
+| `POST` | `/chat/stream` | Chat response as Server-Sent Events (SSE, JSON body) | Rate-limited |
 | `POST` | `/chat/{thread_id}/cancel` | Stop the current HTTP/SSE/WebSocket chat run | Public |
-| `POST` | `/upload` | OCR and ingest PDF/image files into the shared index | Public |
 | `GET` | `/documents` | List indexed documents | Public |
-| `DELETE` | `/documents/by-filename/{filename}` | Delete indexed documents by filename | Public |
-| `POST` | `/documents/{document_id}/reindex` | Reindex one cached document | Admin key |
-| `POST` | `/documents/reindex/by-filename/{filename}` | Reindex cached documents by filename | Admin key |
-| `POST` | `/documents/reindex-jobs` | Start a bulk reindex job | Admin key |
-| `GET` | `/documents/reindex-jobs/{job_id}` | Get bulk job status | Admin key |
-| `DELETE` | `/documents/reindex-jobs/{job_id}` | Request bulk job cancellation | Admin key |
+| `POST` | `/documents` | OCR and ingest PDF/image files into the shared index | Admin key, rate-limited |
+| `DELETE` | `/documents` | Delete indexed documents by `filename` query param | Admin key, rate-limited |
+| `GET` | `/documents/{document_id}/chunks` | List chunks for one indexed document | Public |
+| `GET` | `/documents/{document_id}/chunks/{chunk_id}` | Get one chunk by document and chunk ID | Public |
+| `POST` | `/documents/{document_id}/chunks` | Create and embed a new chunk under an existing document | Admin key, rate-limited |
+| `PATCH` | `/documents/{document_id}/chunks/{chunk_id}` | Partially update a chunk (auto re-embeds on text/breadcrumb change) | Admin key, rate-limited |
+| `DELETE` | `/documents/{document_id}/chunks/{chunk_id}` | Delete a single chunk from an indexed document | Admin key, rate-limited |
+| `POST` | `/documents/reindex` | Reindex cached documents by `filename` query param | Admin key, rate-limited |
+| `POST` | `/documents/{document_id}/reindex` | Reindex one cached document | Admin key, rate-limited |
+| `POST` | `/documents/reindex-jobs` | Start a bulk reindex job | Admin key, rate-limited |
+| `GET` | `/documents/reindex-jobs/{job_id}` | Get bulk job status | Admin key, rate-limited |
+| `DELETE` | `/documents/reindex-jobs/{job_id}` | Request bulk job cancellation | Admin key, rate-limited |
 | `POST` | `/telegram/webhook` | Receive a Telegram update (when enabled) | Telegram secret |
 | `WS` | `/ws/{thread_id}` | Stream chat events over WebSocket | Rate-limited |
 
@@ -64,10 +76,10 @@ uv run uvicorn src.api:app --reload --port 8000
 ### `POST /chat`
 
 Send a text message and receive the complete answer. Chat attachments and
-personal student record lookup are unavailable. Use `POST /upload` to manage
+personal student record lookup are unavailable. Use `POST /documents` to manage
 documents in the shared retrieval index.
 
-Form fields:
+JSON body fields:
 
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
@@ -78,8 +90,8 @@ Example:
 
 ```bash
 curl -X POST http://localhost:8000/chat \
-  -F 'message=What are the requirements for graduation?' \
-  -F 'thread_id=my-thread-id'
+  -H 'Content-Type: application/json' \
+  -d '{"message": "What are the requirements for graduation?", "thread_id": "my-thread-id"}'
 ```
 
 A successful response is a `ChatResponse`:
@@ -112,7 +124,7 @@ you need to stop it before its response arrives.
 
 ### `POST /chat/stream`
 
-Uses the same text form fields as `/chat`, but returns `text/event-stream`.
+Uses the same JSON body fields as `/chat`, but returns `text/event-stream`.
 Each SSE frame has an `id`, an `event` name, and a JSON `data` field. The JSON
 payload is a `ChatStreamEvent`:
 
@@ -150,8 +162,8 @@ Example request:
 
 ```bash
 curl -N -X POST http://localhost:8000/chat/stream \
-  -F 'message=Summarize the academic calendar' \
-  -F 'thread_id=my-thread-id'
+  -H 'Content-Type: application/json' \
+  -d '{"message": "Summarize the academic calendar", "thread_id": "my-thread-id"}'
 ```
 
 To resume an in-memory run, send the last received event ID using either the
@@ -202,29 +214,8 @@ original run (use one worker or sticky routing).
 
 ## Documents
 
-### `POST /upload`
-
-Upload one or more files as repeated `files` form fields (up to
-`UPLOAD_MAX_FILES`, default `10`, per request). Supported formats are
-PDF, PNG, JPEG, GIF, and WEBP, verified by file magic bytes alongside declared
-content type and extension. Filenames are sanitized to their basename. The
-per-file limit is 50 MiB for PDFs and 10 MiB for images. Empty files and
-excessive batches return `400`; unsupported or spoofed media types return `415`;
-files that exceed their limits return `413`. The endpoint returns `201 Created`
-with one result per file and continues processing the remaining files after a
-failure. A file that produces zero indexable chunks or fails ingestion has
-`success: false`, `status: "failed"`, and a client-safe `error`. Its OCR cache,
-when available, can be used for reindexing.
-
-```bash
-curl -X POST http://localhost:8000/upload \
-  -F 'files=@handbook.pdf' \
-  -F 'files=@calendar.png'
-```
-
-Each result includes `success`, `document_id`, `filename`, `document_type`, and
-`status`. It may also include `document_title`, `parsed_pages`, `failed_pages`,
-`ocr_warnings`, `quality_warning`, or `error`.
+All document mutations (`POST /documents`, `DELETE /documents`, and reindex
+endpoints) require `X-Admin-Key` and share the configured rate limit.
 
 ### `GET /documents`
 
@@ -241,27 +232,185 @@ Return a list of indexed documents:
 ]
 ```
 
-### `DELETE /documents/by-filename/{filename}`
+### `POST /documents`
 
-Delete indexed content matching the filename. URL-encode special characters
-in the filename. By default, deletion also removes the OCR cache and original
-file. Set `keep_files=true` to remove only the vectors and search cache.
-You can later delete the retained files by sending a full delete for the same
-filename. Raw file storage retains a filename record for this purpose when
-vectors are removed.
+Upload one or more files as repeated `files` form fields (up to
+`UPLOAD_MAX_FILES`, default `10`, per request). Supported formats are
+PDF, PNG, JPEG, GIF, and WEBP, verified by file magic bytes alongside declared
+content type and extension. Filenames are sanitized to their basename. The
+per-file limit is 50 MiB for PDFs and 10 MiB for images. Empty files and
+excessive batches return `400`; unsupported or spoofed media types return `415`;
+files that exceed their limits return `413`. The endpoint returns `201 Created`
+with one result per file and continues processing the remaining files after a
+failure. A file that produces zero indexable chunks or fails ingestion has
+`success: false`, `status: "failed"`, and a client-safe `error`. Its OCR cache,
+when available, can be used for reindexing.
+
+```bash
+curl -X POST http://localhost:8000/documents \
+  -H 'X-Admin-Key: YOUR_ADMIN_API_KEY' \
+  -F 'files=@handbook.pdf' \
+  -F 'files=@calendar.png'
+```
+
+Each result includes `success`, `document_id`, `filename`, `document_type`, and
+`status`. It may also include `document_title`, `parsed_pages`, `failed_pages`,
+`ocr_warnings`, `quality_warning`, or `error`.
+
+### `DELETE /documents`
+
+Delete indexed content matching the `filename` query parameter. By default,
+deletion also removes the OCR cache and original file. Set `keep_files=true` to
+remove only the vectors and search cache. You can later delete the retained
+files by sending a full delete for the same filename. Raw file storage retains a
+filename record for this purpose when vectors are removed.
 
 ```bash
 curl -X DELETE \
-  'http://localhost:8000/documents/by-filename/handbook.pdf?keep_files=true'
+  'http://localhost:8000/documents?filename=handbook.pdf&keep_files=true' \
+  -H 'X-Admin-Key: YOUR_ADMIN_API_KEY'
 ```
 
 Returns `success`, `document_id`, and `filename`. Returns `404` when no matching
 document exists and `409` if the document is currently locked.
 
+## Document Chunks
+
+Chunks are scoped to an existing indexed `document_id`. Read endpoints (`GET`)
+are public like `GET /documents`; mutations (`POST`, `PATCH`, `DELETE`) require
+`X-Admin-Key` and share the rate limiter.
+
+Manual chunk mutations are written directly to Qdrant (invalidating the Redis
+search cache and mirroring to Neo4j when graph sync is enabled) and do not alter
+the persisted OCR cache. Reindexing that document from its OCR cache later will
+overwrite manual chunk edits.
+
+### `GET /documents/{document_id}/chunks`
+
+Return ordered chunks for one indexed document. Optional query parameters:
+`limit` (`1`–`200`, default `50`), `offset` (default `0`), and `page` (1-based
+page filter). Returns `404` when no indexed chunks exist for `document_id`.
+
+```bash
+curl "http://localhost:8000/documents/document-uuid/chunks?limit=20&offset=0&page=1"
+```
+
+Response (`DocumentChunkListResponse`):
+
+```json
+{
+  "document_id": "document-uuid",
+  "filename": "handbook.pdf",
+  "doc_title": "Academic Handbook",
+  "document_type": "policy",
+  "total": 1,
+  "limit": 20,
+  "offset": 0,
+  "chunks": [
+    {
+      "chunk_id": "document-uuid:chunk:0",
+      "document_id": "document-uuid",
+      "filename": "handbook.pdf",
+      "doc_title": "Academic Handbook",
+      "document_type": "policy",
+      "text": "Academic leave requires approval from the Dean.",
+      "chunk_index": 0,
+      "pages": [1],
+      "source_locations": [{"page": 1}],
+      "breadcrumb": "BAB II > Cuti Akademik",
+      "token_count": 9,
+      "start_char": 0,
+      "end_char": 47
+    }
+  ]
+}
+```
+
+### `GET /documents/{document_id}/chunks/{chunk_id}`
+
+Return one indexed chunk (`ChunkResponse`). Returns `404` if the document or
+chunk does not exist.
+
+```bash
+curl "http://localhost:8000/documents/document-uuid/chunks/document-uuid:chunk:0"
+```
+
+### `POST /documents/{document_id}/chunks`
+
+Create and embed a new chunk under an existing indexed document, inheriting
+`filename`, `doc_title`, and `document_type`. Returns `201 Created` with the
+created `ChunkResponse`.
+
+JSON body fields (`extra` fields are rejected with `422`):
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `text` | string | Yes | Non-empty chunk text |
+| `pages` | list[int] | No | 1-based page numbers (defaults to `[1]`) |
+| `breadcrumb` | string | No | Optional section heading breadcrumb |
+| `chunk_index` | int | No | Non-negative index; appends after max existing index if omitted |
+
+```bash
+curl -X POST http://localhost:8000/documents/document-uuid/chunks \
+  -H 'Content-Type: application/json' \
+  -H 'X-Admin-Key: YOUR_ADMIN_API_KEY' \
+  -d '{"text": "Maximum study load is 24 SKS.", "pages": [3], "breadcrumb": "BAB III"}'
+```
+
+Returns `404` if the target document is not indexed, `409` if the document is
+locked or `chunk_index` collides with an existing chunk, and `422` for invalid
+payloads.
+
+### `PATCH /documents/{document_id}/chunks/{chunk_id}`
+
+Partially update an existing chunk. At least one of `text`, `pages`,
+`breadcrumb`, or `chunk_index` must be provided. Pass `"breadcrumb": null` (or
+`""`) to clear the breadcrumb. Dense and BM25 vectors are recomputed only when
+`text` or `breadcrumb` changes; metadata-only updates (`pages` or `chunk_index`)
+replace the payload in place without calling the embedding provider.
+
+```bash
+curl -X PATCH http://localhost:8000/documents/document-uuid/chunks/document-uuid:chunk:0 \
+  -H 'Content-Type: application/json' \
+  -H 'X-Admin-Key: YOUR_ADMIN_API_KEY' \
+  -d '{"text": "Updated rule text.", "pages": [1, 2]}'
+```
+
+Returns `200 OK` with the updated `ChunkResponse`, `404` when the document or
+chunk is missing, `409` when locked or `chunk_index` collides, and `422` for
+empty or invalid payloads.
+
+### `DELETE /documents/{document_id}/chunks/{chunk_id}`
+
+Delete one chunk from Qdrant, invalidate the search cache, and mirror the
+removal to Neo4j. Deleting the last remaining chunk leaves the OCR cache and
+raw file intact (similar to `DELETE /documents?keep_files=true`) and removes
+the Neo4j `Document` node.
+
+```bash
+curl -X DELETE http://localhost:8000/documents/document-uuid/chunks/document-uuid:chunk:0 \
+  -H 'X-Admin-Key: YOUR_ADMIN_API_KEY'
+```
+
+Returns `{"success": true, "document_id": "...", "chunk_id": "...", "remaining_chunks": 0}`.
+Returns `404` if missing and `409` if the document is locked.
+
 ## Reindexing (admin)
 
-All reindex endpoints require `X-Admin-Key` and share the configured rate
-limit. Reindexing rebuilds the index from OCR cache without running OCR again.
+Reindexing rebuilds the index from OCR cache without running OCR again.
+
+### `POST /documents/reindex`
+
+Reindex every cached document matching the `filename` query parameter. Accepts
+the optional `rebuild_text` query parameter (default `false`) and returns a list
+of per-document results (`document_id`, `filename`, `status`, `chunks`, and
+optional `error`).
+
+```bash
+curl -X POST \
+  'http://localhost:8000/documents/reindex?filename=handbook.pdf&rebuild_text=false' \
+  -H 'X-Admin-Key: YOUR_ADMIN_API_KEY'
+```
 
 ### `POST /documents/{document_id}/reindex`
 
@@ -277,12 +426,6 @@ curl -X POST \
 Returns `document_id`, `filename`, `status`, and `chunks`. Returns `404` when
 OCR cache is missing, `409` when the document is locked, and `500` if
 reindexing fails.
-
-### `POST /documents/reindex/by-filename/{filename}`
-
-Reindex every cached document matching the URL-encoded filename. Accepts the
-same optional `rebuild_text` query parameter and returns a list of per-document
-results (`document_id`, `filename`, `status`, `chunks`, and optional `error`).
 
 ### Bulk reindex jobs
 

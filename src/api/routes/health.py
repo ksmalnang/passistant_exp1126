@@ -11,7 +11,7 @@ from src.config import get_settings
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
-router = APIRouter()
+router = APIRouter(tags=["Health"])
 
 
 def _check_redis_health() -> DependencyHealthResponse:

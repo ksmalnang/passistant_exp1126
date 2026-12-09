@@ -185,6 +185,16 @@ def live_server_url(app: FastAPI) -> Iterator[str]:
 
 
 @pytest.fixture
+def admin_headers(monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
+    """Configure an admin API key for tests calling admin-protected endpoints."""
+    from src.config import get_settings
+
+    key = "test-admin-key"
+    monkeypatch.setattr(get_settings(), "ADMIN_API_KEY", key)
+    return {"X-Admin-Key": key}
+
+
+@pytest.fixture
 def documents_backend(monkeypatch: pytest.MonkeyPatch):
     """Replace the OCR/indexing processor used by the upload service."""
     from src.api import services

@@ -13,7 +13,7 @@ async def test_cors_preflight_allows_delete_and_api_headers(
     api_client: httpx.AsyncClient,
 ) -> None:
     response = await api_client.options(
-        "/documents/by-filename/handbook.pdf",
+        "/documents",
         headers={
             "Origin": "https://client.example",
             "Access-Control-Request-Method": "DELETE",
@@ -28,7 +28,7 @@ async def test_cors_preflight_allows_delete_and_api_headers(
     allowed_headers = {
         h.strip().lower() for h in response.headers["access-control-allow-headers"].split(",")
     }
-    assert "DELETE" in allowed_methods
+    assert {"PATCH", "DELETE"}.issubset(allowed_methods)
     assert {"x-admin-key", "last-event-id", "x-request-id"}.issubset(allowed_headers)
     assert response.headers.get("access-control-allow-credentials") != "true"
 
@@ -50,7 +50,7 @@ async def test_cors_exposes_request_id_and_location_headers(
         h.strip().lower()
         for h in response.headers.get("access-control-expose-headers", "").split(",")
     }
-    assert {"x-request-id", "location"}.issubset(exposed)
+    assert {"x-request-id", "location", "retry-after"}.issubset(exposed)
 
 
 def test_cors_options_disable_credentials_on_wildcard_and_strip_wildcard_in_production() -> None:
