@@ -51,6 +51,7 @@ class VectorStoreTools(
         )
         self.bm25_vector_name = self._BM25_VECTOR_NAME
         self.bm25_vectors_enabled: bool | None = None
+        self._verified_collection: tuple[str, int] | None = None
         self._rrf_warning_emitted = False
 
     def _get_embeddings(self) -> Embeddings:

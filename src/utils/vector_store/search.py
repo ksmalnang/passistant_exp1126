@@ -36,6 +36,7 @@ class SearchOperations:
     if TYPE_CHECKING:
 
         def _get_embeddings(self) -> Embeddings: ...
+        def _discover_bm25_support(self) -> None: ...
         def _ensure_collection_for_vector_size(self, vector_size: int) -> None: ...
         def _get_reranker(self) -> Any: ...
         def _supports_bm25_vectors(self) -> bool: ...
@@ -65,8 +66,7 @@ class SearchOperations:
         Returns:
             Flat list of retrieved chunk results
         """
-        query_embedding = await self._get_embeddings().aembed_query(query)
-        await asyncio.to_thread(self._ensure_collection_for_vector_size, len(query_embedding))
+        await asyncio.to_thread(self._discover_bm25_support)
         revision = await asyncio.to_thread(search_cache_revision, self.cache)
         cache_key = None
         if revision is not None:
@@ -81,6 +81,17 @@ class SearchOperations:
             if cached_results is not None:
                 logger.debug("Returning cached retrieval results for %s", cache_key)
                 return cached_results
+
+        query_embedding = await self._get_embeddings().aembed_query(query)
+        await asyncio.to_thread(self._ensure_collection_for_vector_size, len(query_embedding))
+        if revision is not None:
+            cache_key = self._build_search_cache_key(
+                query=query,
+                document_type=document_type,
+                top_k=top_k,
+                score_threshold=score_threshold,
+                revision=revision,
+            )
 
         limited = await self._search_one(
             query=query,
@@ -102,9 +113,11 @@ class SearchOperations:
         *,
         rerank: bool = True,
     ) -> list[list[dict]]:
-        """Retrieve query variants, optionally deferring reranking to the merged pool."""
-        embeddings = await self._get_embeddings().aembed_documents(queries)
-        await asyncio.to_thread(self._ensure_collection_for_vector_size, len(embeddings[0]))
+        """Retrieve query variants, checking cache before embedding misses."""
+        if not queries:
+            return []
+
+        await asyncio.to_thread(self._discover_bm25_support)
         revision = await asyncio.to_thread(search_cache_revision, self.cache)
         query_filter = self._build_document_filter(document_type)
         cache_keys = [
@@ -123,31 +136,51 @@ class SearchOperations:
 
         resolved: dict[int, list[dict]] = {}
         misses: list[int] = []
-        for index, cache_key in enumerate(cache_keys):
-            cached = await asyncio.to_thread(self.cache.get_json, cache_key) if cache_key else None
+        cached_values = await asyncio.to_thread(
+            lambda: [self.cache.get_json(key) if key else None for key in cache_keys]
+        )
+        for index, cached in enumerate(cached_values):
             if cached is None:
                 misses.append(index)
             else:
                 resolved[index] = cached
 
         if misses:
+            missed_queries = [queries[index] for index in misses]
+            embeddings = await self._get_embeddings().aembed_documents(missed_queries)
+            await asyncio.to_thread(self._ensure_collection_for_vector_size, len(embeddings[0]))
+            if revision is not None:
+                for index in misses:
+                    cache_keys[index] = self._build_search_cache_key(
+                        query=queries[index],
+                        document_type=document_type,
+                        top_k=top_k,
+                        score_threshold=score_threshold,
+                        revision=revision,
+                        rerank=rerank,
+                    )
             fetched = await asyncio.gather(
                 *[
                     self._search_one(
                         query=queries[index],
-                        query_embedding=embeddings[index],
+                        query_embedding=embedding,
                         query_filter=query_filter,
                         top_k=top_k,
                         score_threshold=score_threshold,
                         rerank=rerank,
                     )
-                    for index in misses
+                    for index, embedding in zip(misses, embeddings, strict=True)
                 ]
             )
+            to_cache: list[tuple[str, list[dict]]] = []
             for index, found in zip(misses, fetched, strict=True):
                 if cache_key := cache_keys[index]:
-                    await asyncio.to_thread(self.cache.set_json, cache_key, found)
+                    to_cache.append((cache_key, found))
                 resolved[index] = found
+            if to_cache:
+                await asyncio.to_thread(
+                    lambda: [self.cache.set_json(key, found) for key, found in to_cache]
+                )
 
         return [resolved[index] for index in range(len(queries))]
 

@@ -7,7 +7,7 @@ import csv
 import json
 from pathlib import Path
 
-from scripts.b5_evaluation import ROOT, digest, load_cases, read_ocr
+from scripts.rag_evaluation import ROOT, digest, load_cases, read_ocr
 from src.eval.retrieval_recall import ReferenceSpan, passage_recall
 
 

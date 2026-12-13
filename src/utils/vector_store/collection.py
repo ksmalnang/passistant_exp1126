@@ -31,13 +31,35 @@ class CollectionOperations:
     bm25_vectors_enabled: bool | None
     retrieval_strategy: RetrievalStrategy
     _rrf_warning_emitted: bool
+    _verified_collection: tuple[str, int] | None
 
     def ensure_collection(self) -> None:
         """Create the collection if it does not exist and detect BM25-vector support."""
         self._ensure_collection_for_vector_size(self.vector_size)
 
+    def _discover_bm25_support(self) -> None:
+        """Populate BM25 support from existing collection metadata without creating it."""
+        if self.bm25_vectors_enabled is not None:
+            return
+        if not self.client.collection_exists(self.collection_name):
+            return
+        info = self.client.get_collection(self.collection_name)
+        current_vector_size = self._get_collection_vector_size(info)
+        self.bm25_vectors_enabled = self._collection_has_bm25_vectors(info)
+        if current_vector_size is not None:
+            self.vector_size = current_vector_size
+            if self.bm25_vectors_enabled:
+                self._verified_collection = (self.collection_name, current_vector_size)
+
     def _ensure_collection_for_vector_size(self, vector_size: int) -> None:
         """Ensure the collection exists and matches the requested dense vector size."""
+        verified = getattr(self, "_verified_collection", None)
+        if (
+            verified == (self.collection_name, vector_size)
+            and self.bm25_vectors_enabled is not None
+        ):
+            return
+
         if not self.client.collection_exists(self.collection_name):
             self.client.create_collection(
                 collection_name=self.collection_name,
@@ -49,6 +71,7 @@ class CollectionOperations:
             )
             self.bm25_vectors_enabled = True
             self.vector_size = vector_size
+            self._verified_collection = (self.collection_name, vector_size)
             logger.info(
                 "Created Qdrant collection: %s",
                 self.collection_name,
@@ -80,6 +103,7 @@ class CollectionOperations:
                 )
                 self.bm25_vectors_enabled = True
                 self.vector_size = vector_size
+                self._verified_collection = (self.collection_name, vector_size)
                 return
             raise RuntimeError(
                 "Qdrant collection vector size mismatch: "
@@ -87,9 +111,10 @@ class CollectionOperations:
                 f"Recreate collection '{self.collection_name}' or use a matching embedding model."
             )
 
-        self.bm25_vectors_enabled = self._collection_has_bm25_vectors()
+        self.bm25_vectors_enabled = self._collection_has_bm25_vectors(info)
         self.vector_size = current_vector_size or vector_size
         if self.bm25_vectors_enabled:
+            self._verified_collection = (self.collection_name, vector_size)
             return
 
         try:
@@ -99,6 +124,7 @@ class CollectionOperations:
             )
         except Exception as exc:
             self.bm25_vectors_enabled = False
+            self._verified_collection = (self.collection_name, vector_size)
             if self.retrieval_strategy == "rrf" and not self._rrf_warning_emitted:
                 logger.warning(
                     "Collection %s does not support BM25 vectors yet; "
@@ -111,6 +137,7 @@ class CollectionOperations:
             return
 
         self.bm25_vectors_enabled = self._collection_has_bm25_vectors()
+        self._verified_collection = (self.collection_name, vector_size)
 
     def _query_points(self, **kwargs: Any) -> list[Any]:
         """Normalize Qdrant query responses across client versions and test doubles."""
@@ -153,9 +180,10 @@ class CollectionOperations:
             )
         }
 
-    def _collection_has_bm25_vectors(self) -> bool:
+    def _collection_has_bm25_vectors(self, info: Any | None = None) -> bool:
         """Check whether the current collection exposes the configured BM25 vector field."""
-        info = self.client.get_collection(self.collection_name)
+        if info is None:
+            info = self.client.get_collection(self.collection_name)
         sparse_vectors = getattr(info.config.params, "sparse_vectors", None)
         if sparse_vectors is None:
             return False

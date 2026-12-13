@@ -59,6 +59,7 @@ class EvaluationConfig:
     output_dir: Path = Path("src/eval/reports")
     run_name: str | None = None
     openrouter: OpenRouterSettings | None = None
+    resume_from: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -75,3 +76,6 @@ class RunContext:
     collection: str = ""
     index_points: int | None = None
     index_manifest: str | None = None
+    status: str = "completed"
+    total_samples: int | None = None
+    stop_reason: str | None = None

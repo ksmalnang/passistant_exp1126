@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
-PACK = ROOT / "experiments/b5"
+PACK = ROOT / "experiments/rag_evaluation"
 SPLITS = ("development", "final", "scenarios")
 
 

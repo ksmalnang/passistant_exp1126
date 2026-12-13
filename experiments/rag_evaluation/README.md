@@ -15,7 +15,7 @@ Paket ini menyiapkan data dan rekaman untuk mengisi `b5-evaluasi.tex`. Pertanyaa
 Gunakan environment proyek. Bila dependency belum tersedia, instal dengan `uv sync --locked --extra eval`. Pemeriksaan berikut hanya membaca file lokal dan dapat dijalankan tanpa API key.
 
 ```powershell
-uv run --offline --no-sync python -m scripts.b5_evaluation check
+uv run --offline --no-sync python -m scripts.rag_evaluation check
 ```
 
 Korpus contoh mengikuti empat PDF di `.agent/assets/kb` (360 halaman). Pertanyaan utama mengambil bukti dari keempat PDF. Satu halaman berstatus OCR `empty` pada panduan akademik. Pada PDF fisik halaman 10, pemeriksaan visual menemukan hanya nomor halaman cetak iii. Catat asal publik dokumen saat menetapkan korpus penelitian. Paket menggunakan UUID dari cache OCR lokal. Indeks yang dibangun ulang dapat memakai ID lain, termasuk `kb-...`. Cocokkan SHA-256 PDF dan teks OCR sebelum memetakan ulang ID dokumen di inventaris dan data uji. Untuk memakai revisi paket di folder lain, tambahkan `--pack <folder>` sebelum `check` atau `capture`. Opsi `--ocr-cache <folder>` memilih salinan OCR.
@@ -29,8 +29,8 @@ Terdapat irisan materi dengan fixture lama. DEV-03 menggunakan aturan PRS yang j
 **Capture memanggil pipeline PASsistant dan dapat memakai saldo.** Siapkan Qdrant yang sudah terisi, layanan terkait konfigurasi aktif, dan kredensial aplikasi. Untuk satu percobaan final, jalankan blok berikut. Ganti nama direktori setiap pengulangan agar rekaman lama tetap utuh. Untuk latihan, pilih `development` dan gunakan folder lain.
 
 ```powershell
-$run = "src/eval/reports/b5/final-01"
-uv run --no-sync python -m scripts.b5_evaluation capture --split final --out $run
+$run = "src/eval/reports/rag_evaluation/final-01"
+uv run --no-sync python -m scripts.rag_evaluation capture --split final --out $run
 ```
 
 Capture memeriksa kecocokan himpunan ID dokumen koleksi dengan korpus yang dibekukan sebelum mengirim pertanyaan. Jika ada ID hilang atau tambahan, pilih koleksi yang cocok atau revisi inventaris dan versi korpus agar mencakup dokumen publik yang benar-benar dipakai. Setelah cocok, capture menjalankan workflow LangGraph asli secara berurutan. Tiap kasus memperoleh sesi baru. `run.json` menyimpan daftar ID dan jumlah chunk pada indeks aktif. Gunakan hitungan itu untuk jumlah potongan dalam konfigurasi pelaksanaan. `turns.jsonl` menyimpan jawaban, status, waktu, sitasi, daftar chunk utama sebelum ekspansi, dan konteks aktual generator. `generator_context` menyimpan pula instruksi konteks dan bukti giliran sebelumnya jika digunakan. Jika workflow menjawab melalui fallback tanpa memanggil generator, kolom konteks generator kosong atau tidak ada. Kegagalan dan percobaan terputus dapat ditelusuri dari baris giliran yang sudah ditulis.
@@ -38,13 +38,13 @@ Capture memeriksa kecocokan himpunan ID dokumen koleksi dengan korpus yang dibek
 **Skenario khusus juga memanggil pipeline.** Setiap baris memulai percakapan tersendiri. Giliran pada baris yang sama memakai sesi yang sama. Referensi dan kriteria di berkas kasus hanya untuk pemeriksa.
 
 ```powershell
-uv run --no-sync python -m scripts.b5_evaluation capture --split scenarios --out src/eval/reports/b5/skenario-01
+uv run --no-sync python -m scripts.rag_evaluation capture --split scenarios --out src/eval/reports/rag_evaluation/skenario-01
 ```
 
 **Setelah capture**, hitung Passage Recall dan cakupan akhir secara lokal. Perintah ini membaca rekaman yang sudah ada.
 
 ```powershell
-uv run --offline --no-sync python -m scripts.b5_passages --run $run
+uv run --offline --no-sync python -m scripts.rag_passages --run $run
 ```
 
 `passages.csv` berisi dua baris per pertanyaan. Keputusan `hit` atau `miss` mengikuti urutan rentang rujukan. Perhitungan memakai gabungan interval dari dokumen yang sama dan membolehkan celah spasi. Untuk chunk lama tanpa offset yang cocok, teks chunk harus ditemukan secara utuh dan unik dalam OCR sumber. Rentang ambigu yang menentukan hasil, rekaman hilang, dan tahap yang gagal disertai alasan serta skor kosong. Jika generator gagal setelah retrieval berhasil, tahap retrieval yang sudah terekam tetap dapat dinilai. Jumlah karakter merupakan total panjang teks semua chunk pada tahap itu, termasuk overlap.

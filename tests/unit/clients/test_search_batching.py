@@ -57,10 +57,16 @@ class _FakeCache:
 class _FakeQdrant:
     """Minimal Qdrant client double covering the dense retrieval path."""
 
+    def __init__(self) -> None:
+        self.collection_exists_calls = 0
+        self.get_collection_calls = 0
+
     def collection_exists(self, name: str) -> bool:
+        self.collection_exists_calls += 1
         return True
 
     def get_collection(self, name: str) -> Any:
+        self.get_collection_calls += 1
         params = SimpleNamespace(vectors=SimpleNamespace(size=2), sparse_vectors=None)
         return SimpleNamespace(config=SimpleNamespace(params=params))
 
@@ -188,3 +194,100 @@ async def test_deleted_document_stays_out_of_search_and_follow_up(tmp_path, monk
 
     assert later == []
     assert follow_up["retrieved_chunks"] == []
+
+
+async def test_unit_search_many_cache_hit_skips_embeddings_and_metadata(
+    tools: tuple[VectorStoreTools, _FakeEmbeddings],
+) -> None:
+    """A fully cached search_many returns without calling the embedding API or Qdrant."""
+    store, embeddings = tools
+    queries = ["pembayaran dpp", "syarat perwalian"]
+
+    first = await store.search_many(queries, top_k=3)
+    assert len(embeddings.batches) == 1
+    meta_calls_after_first = (
+        store.client.collection_exists_calls,  # type: ignore[attr-defined]
+        store.client.get_collection_calls,  # type: ignore[attr-defined]
+    )
+
+    second = await store.search_many(queries, top_k=3)
+
+    assert second == first
+    assert len(embeddings.batches) == 1
+    assert (
+        store.client.collection_exists_calls,  # type: ignore[attr-defined]
+        store.client.get_collection_calls,  # type: ignore[attr-defined]
+    ) == meta_calls_after_first
+
+
+async def test_unit_search_many_partial_cache_hit_embeds_only_misses(
+    tools: tuple[VectorStoreTools, _FakeEmbeddings],
+) -> None:
+    """Only uncached query variants are sent to the embedding API."""
+    store, embeddings = tools
+
+    await store.search_many(["pembayaran dpp"], top_k=3)
+    await store.search_many(["pembayaran dpp", "syarat perwalian"], top_k=3)
+
+    assert embeddings.batches == [["pembayaran dpp"], ["syarat perwalian"]]
+
+
+async def test_unit_search_similar_cache_hit_skips_embedding(
+    tools: tuple[VectorStoreTools, _FakeEmbeddings],
+) -> None:
+    """A cached search_similar returns without calling aembed_query."""
+    store, embeddings = tools
+
+    first = await store.search_similar("beban sks", top_k=3)
+    second = await store.search_similar("beban sks", top_k=3)
+
+    assert second == first
+    assert embeddings.single == ["beban sks"]
+
+
+async def test_unit_collection_verification_is_not_repeated_across_searches(
+    tools: tuple[VectorStoreTools, _FakeEmbeddings],
+) -> None:
+    """Verified collection metadata is reused across uncached searches."""
+    store, _ = tools
+
+    await store.search_many(["query pertama"], top_k=3)
+    exists_after_first = store.client.collection_exists_calls  # type: ignore[attr-defined]
+    info_after_first = store.client.get_collection_calls  # type: ignore[attr-defined]
+
+    await store.search_many(["query kedua"], top_k=3)
+
+    assert store.client.collection_exists_calls == exists_after_first  # type: ignore[attr-defined]
+    assert store.client.get_collection_calls == info_after_first  # type: ignore[attr-defined]
+
+
+def test_unit_bm25_embedder_is_shared_across_vector_store_instances(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Warm-up on one VectorStoreTools instance populates the shared BM25 encoder."""
+    created: list[object] = []
+
+    class _FakeSparseTextEmbedding:
+        def __init__(self, **kwargs: Any) -> None:
+            self.kwargs = kwargs
+            created.append(self)
+
+    import sys
+    import types
+
+    fake_sparse = types.ModuleType("fastembed.sparse")
+    fake_sparse.SparseTextEmbedding = _FakeSparseTextEmbedding  # type: ignore[attr-defined]
+    fake_fastembed = types.ModuleType("fastembed")
+    fake_fastembed.sparse = fake_sparse  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "fastembed", fake_fastembed)
+    monkeypatch.setitem(sys.modules, "fastembed.sparse", fake_sparse)
+
+    from src.utils.vector_store import bm25
+
+    monkeypatch.setattr(bm25, "_BM25_EMBEDDERS", {}, raising=False)
+
+    first = VectorStoreTools(client=_FakeQdrant(), cache=_FakeCache())
+    second = VectorStoreTools(client=_FakeQdrant(), cache=_FakeCache())
+
+    assert first._get_bm25_text_embedder() is second._get_bm25_text_embedder()
+    assert len(created) == 1

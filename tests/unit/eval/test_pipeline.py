@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from src.eval.models import DatasetSample
-from src.eval.pipeline import apply_fixtures, load_fixtures, strip_citations
+from src.eval.pipeline import LivePipeline, apply_fixtures, load_fixtures, strip_citations
+from src.graphs.workflow import build_fallback_response
+from src.utils.state import AgentState
 
 
 def _sample(sample_id: str = "q_001") -> DatasetSample:
@@ -40,3 +43,119 @@ def test_load_fixtures_reads_json_object(tmp_path: Path) -> None:
     path.write_text('{"q_001": {"response": "a"}}', encoding="utf-8")
 
     assert load_fixtures(path) == {"q_001": {"response": "a"}}
+
+
+async def test_live_pipeline_requires_response_llm(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("src.clients.llm.get_response_llm", lambda: None)
+    monkeypatch.setattr("src.utils.vector_store.VectorStoreTools", lambda: object())
+
+    with pytest.raises(RuntimeError, match="Live evaluation needs a response LLM"):
+        await LivePipeline().run([_sample()])
+
+
+def _patch_live_dependencies(
+    monkeypatch: pytest.MonkeyPatch,
+    retrieval_update: dict[str, Any],
+    response_update: dict[str, Any] | None = None,
+) -> list[AgentState]:
+    class DummyLLM:
+        streaming = True
+
+    class DummyVectorTools:
+        retrieval_strategy = "reranker"
+
+    class FakeRetrievalNode:
+        def __init__(self, **_: Any) -> None:
+            self.top_k = 5
+            self.graph_expander = None
+
+        async def run(self, state: AgentState) -> dict[str, Any]:
+            return dict(retrieval_update)
+
+    generated_states: list[AgentState] = []
+
+    class FakeResponseService:
+        def __init__(self, **_: Any) -> None:
+            pass
+
+        def generate(self, state: AgentState) -> dict[str, Any]:
+            raise AssertionError("LivePipeline should await agenerate(), not sync generate()")
+
+        async def agenerate(self, state: AgentState) -> dict[str, Any]:
+            generated_states.append(state)
+            return dict(response_update or {"draft_response": "Jawaban [1]."})
+
+    monkeypatch.setattr("src.clients.llm.get_response_llm", lambda: DummyLLM())
+    monkeypatch.setattr("src.clients.llm.get_rewrite_llm", lambda: None)
+    monkeypatch.setattr("src.utils.vector_store.VectorStoreTools", DummyVectorTools)
+    monkeypatch.setattr("src.utils.nodes.retrieval.RetrievalNode", FakeRetrievalNode)
+    monkeypatch.setattr(
+        "src.services.response_generation.ResponseGenerationService", FakeResponseService
+    )
+    return generated_states
+
+
+async def test_live_pipeline_records_only_generator_cited_contexts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    chunks = [
+        {"chunk_id": "c1", "text": "Konteks kuat", "score": 0.85, "filename": "a.pdf"},
+        {"chunk_id": "c2", "text": "Konteks lemah", "score": -0.4, "filename": "b.pdf"},
+    ]
+    generated = _patch_live_dependencies(monkeypatch, {"retrieved_chunks": chunks})
+
+    results = await LivePipeline().run([_sample()])
+
+    assert len(generated) == 1
+    assert results[0].response == "Jawaban [1]."
+    assert results[0].retrieved_contexts == ["Konteks kuat"]
+    assert [chunk["chunk_id"] for chunk in results[0].retrieved_chunks] == ["c1", "c2"]
+    assert results[0].failures == {}
+
+
+async def test_live_pipeline_uses_workflow_fallback_when_retrieval_is_empty(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    generated = _patch_live_dependencies(monkeypatch, {"retrieved_chunks": []})
+
+    results = await LivePipeline().run([_sample()])
+
+    assert generated == []
+    assert results[0].response == build_fallback_response(AgentState())["draft_response"]
+    assert results[0].retrieved_contexts == []
+    assert results[0].failures == {}
+
+
+async def test_live_pipeline_marks_response_error_as_pipeline_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    chunks = [{"chunk_id": "c1", "text": "Konteks kuat", "score": 0.9, "filename": "a.pdf"}]
+    _patch_live_dependencies(
+        monkeypatch,
+        {"retrieved_chunks": chunks},
+        response_update={
+            "draft_response": "I apologize, but I encountered an error processing your request.",
+            "error": "openrouter timeout",
+        },
+    )
+
+    results = await LivePipeline().run([_sample()])
+
+    assert results[0].response == ""
+    assert results[0].retrieved_contexts == ["Konteks kuat"]
+    assert results[0].failures == {"pipeline": "openrouter timeout"}
+
+
+async def test_live_pipeline_marks_retrieval_error_as_pipeline_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    generated = _patch_live_dependencies(
+        monkeypatch, {"error": "Retrieval failed due to Qdrant outage"}
+    )
+
+    results = await LivePipeline().run([_sample()])
+
+    assert generated == []
+    assert results[0].response == ""
+    assert results[0].retrieved_contexts == []
+    assert results[0].failures == {"pipeline": "Retrieval failed due to Qdrant outage"}

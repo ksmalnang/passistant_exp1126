@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import csv
+import io
 import json
 import logging
+import os
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +17,7 @@ logger = logging.getLogger(__name__)
 SCHEMA_VERSION = 1
 BREAKDOWN_FIELDS = ("question_type", "topic", "answerable", "dataset_version", "source_doc_version")
 CSV_METADATA_COLUMNS = ("question_type", "topic", "answerable", "dataset_version")
+_NON_METRIC_FAILURES = {"pipeline"}
 
 
 def build_report(
@@ -24,30 +27,37 @@ def build_report(
     context: RunContext,
 ) -> dict[str, Any]:
     """Assemble the full report structure written to disk."""
+    run_info: dict[str, Any] = {
+        "name": run_name(config, context),
+        "status": context.status,
+        "started_at": context.started_at.isoformat(),
+        "duration_seconds": round(context.duration_seconds, 1),
+        "mode": config.mode,
+        "dataset": {
+            "name": config.dataset_path.name,
+            "path": str(config.dataset_path),
+            "sample_count": len(results),
+            "total_samples": (
+                context.total_samples if context.total_samples is not None else len(results)
+            ),
+        },
+        "retrieval": {"strategy": context.strategy, "top_k": context.top_k},
+        "index": {
+            "collection": context.collection,
+            "points": context.index_points,
+            "manifest": context.index_manifest,
+        },
+        "models": {
+            "judge": context.judge_model,
+            "embedding": context.embedding_model,
+            "pipeline": context.pipeline_model,
+        },
+    }
+    if context.stop_reason:
+        run_info["stop_reason"] = context.stop_reason
     return {
         "schema_version": SCHEMA_VERSION,
-        "run": {
-            "name": run_name(config, context),
-            "started_at": context.started_at.isoformat(),
-            "duration_seconds": round(context.duration_seconds, 1),
-            "mode": config.mode,
-            "dataset": {
-                "name": config.dataset_path.name,
-                "path": str(config.dataset_path),
-                "sample_count": len(results),
-            },
-            "retrieval": {"strategy": context.strategy, "top_k": context.top_k},
-            "index": {
-                "collection": context.collection,
-                "points": context.index_points,
-                "manifest": context.index_manifest,
-            },
-            "models": {
-                "judge": context.judge_model,
-                "embedding": context.embedding_model,
-                "pipeline": context.pipeline_model,
-            },
-        },
+        "run": run_info,
         "aggregate": aggregate_scores(results),
         "breakdown": metadata_breakdown(results),
         "usage": usage,
@@ -55,20 +65,27 @@ def build_report(
     }
 
 
-def write_report(report: dict[str, Any], config: EvaluationConfig) -> dict[str, Path]:
-    """Write the report as JSON, CSV, and Markdown; return the three paths."""
+def write_report(
+    report: dict[str, Any],
+    config: EvaluationConfig,
+    *,
+    checkpoint_path: Path | None = None,
+) -> dict[str, Path]:
+    """Write the report atomically as JSON, CSV, and Markdown; return artifact paths."""
     name = report["run"]["name"]
     paths = {
         "json": config.output_dir / f"{name}.json",
         "csv": config.output_dir / f"{name}.csv",
         "markdown": config.output_dir / f"{name}.md",
     }
+    if checkpoint_path is not None:
+        paths["checkpoint"] = checkpoint_path
     report["artifacts"] = {key: str(path) for key, path in paths.items()}
     config.output_dir.mkdir(parents=True, exist_ok=True)
 
-    paths["json"].write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+    _atomic_write_text(paths["json"], json.dumps(report, indent=2, ensure_ascii=False))
     _write_samples_csv(report, paths["csv"])
-    paths["markdown"].write_text(render_markdown(report), encoding="utf-8")
+    _atomic_write_text(paths["markdown"], render_markdown(report))
     logger.info("Wrote report artifacts: %s", ", ".join(str(path) for path in paths.values()))
     return paths
 
@@ -87,7 +104,12 @@ def aggregate_scores(results: list[SampleResult]) -> dict[str, Any]:
     `scored: 0`, so a metric can never silently vanish from the report.
     """
     metrics = sorted(
-        {metric for result in results for metric in (*result.scores, *result.failures)}
+        {
+            metric
+            for result in results
+            for metric in (*result.scores, *result.failures)
+            if metric not in _NON_METRIC_FAILURES
+        }
     )
     aggregate: dict[str, Any] = {"sample_count": len(results), "metrics": {}}
     for metric in metrics:
@@ -119,6 +141,11 @@ def render_markdown(report: dict[str, Any]) -> str:
     """Render a readable Markdown summary of the report."""
     run = report["run"]
     metrics = list(report["aggregate"]["metrics"])
+    sample_count = run["dataset"]["sample_count"]
+    total_samples = run["dataset"].get("total_samples", sample_count)
+    samples_label = (
+        f"{sample_count}/{total_samples}" if total_samples != sample_count else str(sample_count)
+    )
     lines = [
         f"# RAGAS evaluation — {run['dataset']['name']}",
         "",
@@ -126,7 +153,12 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"- Mode: {run['mode']} | Retrieval: {run['retrieval']['strategy']} "
         f"(top_k={run['retrieval']['top_k']})",
         f"- Judge: {run['models']['judge']} | Embeddings: {run['models']['embedding']}",
-        f"- Samples: {run['dataset']['sample_count']} | Duration: {run['duration_seconds']}s",
+        f"- Samples: {samples_label} | Duration: {run['duration_seconds']}s",
+    ]
+    if run.get("status", "completed") != "completed":
+        reason = f" ({run['stop_reason']})" if run.get("stop_reason") else ""
+        lines.append(f"- Status: **{run['status']}**{reason}")
+    lines += [
         "",
         "## Aggregate scores",
         "",
@@ -136,7 +168,7 @@ def render_markdown(report: dict[str, Any]) -> str:
                 [
                     metric,
                     _number(entry["mean"]),
-                    f"{entry['scored']}/{run['dataset']['sample_count']}",
+                    f"{entry['scored']}/{sample_count}",
                 ]
                 for metric, entry in report["aggregate"]["metrics"].items()
             ],
@@ -190,23 +222,30 @@ def _write_samples_csv(report: dict[str, Any], path: Path) -> None:
         *metrics,
         "failed_metrics",
     ]
-    with open(path, "w", encoding="utf-8", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=fieldnames)
-        writer.writeheader()
-        for sample in report["samples"]:
-            metadata = sample["metadata"]
-            row: dict[str, Any] = {
-                "id": sample["id"],
-                "user_input": sample["user_input"],
-                "retrieved_context_count": sample["retrieved_context_count"],
-                "response_chars": len(sample["response"]),
-                "failed_metrics": ";".join(sample["failures"]),
-            }
-            for column in CSV_METADATA_COLUMNS:
-                row[column] = metadata.get(column, "")
-            for metric in metrics:
-                row[metric] = sample["scores"].get(metric, "")
-            writer.writerow(row)
+    buffer = io.StringIO()
+    writer = csv.DictWriter(buffer, fieldnames=fieldnames)
+    writer.writeheader()
+    for sample in report["samples"]:
+        metadata = sample["metadata"]
+        row: dict[str, Any] = {
+            "id": sample["id"],
+            "user_input": sample["user_input"],
+            "retrieved_context_count": sample["retrieved_context_count"],
+            "response_chars": len(sample["response"]),
+            "failed_metrics": ";".join(sample["failures"]),
+        }
+        for column in CSV_METADATA_COLUMNS:
+            row[column] = metadata.get(column, "")
+        for metric in metrics:
+            row[metric] = sample["scores"].get(metric, "")
+        writer.writerow(row)
+    _atomic_write_text(path, buffer.getvalue())
+
+
+def _atomic_write_text(path: Path, content: str) -> None:
+    tmp_path = path.with_name(f".{path.name}.tmp")
+    tmp_path.write_text(content, encoding="utf-8")
+    os.replace(tmp_path, path)
 
 
 def _sample_record(result: SampleResult) -> dict[str, Any]:

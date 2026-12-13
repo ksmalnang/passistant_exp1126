@@ -56,7 +56,7 @@ class DocumentIndexingService:
     and Qdrant client access so that no duplicate connections are created.
     """
 
-    _EMBEDDING_BATCH_SIZE = 32
+    _EMBEDDING_BATCH_SIZE = 24
 
     def __init__(
         self,

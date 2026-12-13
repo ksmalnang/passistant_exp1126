@@ -9,7 +9,9 @@ import logging
 import os
 import signal
 import sys
-from collections.abc import Sequence
+import threading
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -101,6 +103,12 @@ def _add_evaluate_args(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument("--run-name", default=None, help="Report file stem")
     parser.add_argument(
+        "--resume",
+        type=Path,
+        default=None,
+        help="Resume an interrupted evaluation from its .checkpoint.jsonl file",
+    )
+    parser.add_argument(
         "--strategy",
         choices=DEFAULT_STRATEGIES,
         default=None,
@@ -157,16 +165,27 @@ def _run_evaluate(args: argparse.Namespace) -> None:
     if args.mode == "live" and args.fixture:
         raise SystemExit("--fixture only applies to --mode fixture")
     _apply_env_overrides(args)
+    output_dir = args.output_dir
+    if args.resume is not None and output_dir == DEFAULT_OUTPUT_DIR:
+        output_dir = args.resume.parent
     config = EvaluationConfig(
         dataset_path=args.dataset,
         mode=args.mode,
         fixture_path=args.fixture,
-        output_dir=args.output_dir,
+        output_dir=output_dir,
         run_name=args.run_name,
         openrouter=_openrouter_settings(args),
+        resume_from=args.resume,
     )
-    report = asyncio.run(run_evaluation(config))
-    _print_report_summary(report)
+    stop_event = threading.Event()
+    with _install_interrupt_handler(stop_event):
+        report = asyncio.run(run_evaluation(config, stop_event=stop_event))
+    _print_report_summary(report, args)
+    status = report["run"].get("status", "completed")
+    if status == "interrupted":
+        raise SystemExit(130)
+    if status == "insufficient_credits":
+        raise SystemExit(2)
 
 
 def _run_build_dataset(args: argparse.Namespace) -> None:
@@ -264,16 +283,24 @@ def _passthrough_args(args: argparse.Namespace) -> list[str]:
     return extra
 
 
-def _print_report_summary(report: dict[str, Any]) -> None:
+def _print_report_summary(
+    report: dict[str, Any],
+    args: argparse.Namespace | None = None,
+) -> None:
     run = report["run"]
+    sample_count = run["dataset"]["sample_count"]
+    total_samples = run["dataset"].get("total_samples", sample_count)
+    status = run.get("status", "completed")
     print(f"\n=== {run['name']} ===")
     print(
-        f"dataset={run['dataset']['name']} samples={run['dataset']['sample_count']} "
-        f"mode={run['mode']} strategy={run['retrieval']['strategy']}"
+        f"dataset={run['dataset']['name']} samples={sample_count}/{total_samples} "
+        f"mode={run['mode']} strategy={run['retrieval']['strategy']} status={status}"
     )
+    if run.get("stop_reason"):
+        print(f"stopped: {run['stop_reason']}")
     for metric, entry in report["aggregate"]["metrics"].items():
         mean = f"{entry['mean']:.4f}" if entry["mean"] is not None else "n/a"
-        print(f"  {metric:24s} {mean}  ({entry['scored']}/{run['dataset']['sample_count']} scored)")
+        print(f"  {metric:24s} {mean}  ({entry['scored']}/{sample_count} scored)")
     usage = report["usage"]
     print(
         f"usage: {usage['request_count']} requests, {usage['total_tokens']} tokens, "
@@ -281,7 +308,44 @@ def _print_report_summary(report: dict[str, Any]) -> None:
     )
     print("Artifacts:")
     for kind, path in report["artifacts"].items():
-        print(f"  {kind:9s} {path}")
+        print(f"  {kind:10s} {path}")
+    checkpoint = report["artifacts"].get("checkpoint")
+    if status != "completed" and checkpoint:
+        fixture_flag = f" --fixture {args.fixture}" if args and args.fixture else ""
+        print(
+            "\nResume with:\n"
+            f"  uv run ragas-eval evaluate --dataset {run['dataset']['path']} "
+            f"--mode {run['mode']}{fixture_flag} --resume {checkpoint}"
+        )
+
+
+@contextmanager
+def _install_interrupt_handler(
+    stop_event: threading.Event,
+) -> Iterator[Callable[[int, Any], None]]:
+    """Gracefully stop on the first Ctrl+C so partial results flush; force exit on the second."""
+    previous_int = signal.getsignal(signal.SIGINT)
+    previous_term = signal.getsignal(signal.SIGTERM)
+
+    def handle(signum: int, frame: Any) -> None:  # noqa: ARG001
+        if not stop_event.is_set():
+            stop_event.set()
+            print(
+                "\n[Interrupted] Finishing in-flight step and saving partial report... "
+                "(press Ctrl+C again to force exit)",
+                flush=True,
+            )
+            return
+        print("\n[Force Exit] Completed samples are already saved in the checkpoint.", flush=True)
+        os._exit(130)
+
+    signal.signal(signal.SIGINT, handle)
+    signal.signal(signal.SIGTERM, handle)
+    try:
+        yield handle
+    finally:
+        signal.signal(signal.SIGINT, previous_int)
+        signal.signal(signal.SIGTERM, previous_term)
 
 
 def _configure_logging() -> None:

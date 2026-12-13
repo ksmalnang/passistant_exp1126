@@ -5,10 +5,10 @@ from pathlib import Path
 
 import pytest
 
-from scripts.b5_evaluation import load_cases
+from scripts.rag_evaluation import load_cases
 from src.eval.dataset import load_dataset
 
-PACK = Path(__file__).resolve().parents[3] / "experiments" / "b5"
+PACK = Path(__file__).resolve().parents[3] / "experiments" / "rag_evaluation"
 
 
 def test_example_splits_and_scenarios() -> None:

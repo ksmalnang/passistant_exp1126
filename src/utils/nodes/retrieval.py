@@ -255,13 +255,21 @@ class RetrievalNode:
             joint_ranking = strategy == "reranker"
             candidate_limit = self.top_k * self.candidate_multiplier
             search_options: dict[str, Any] = {"rerank": False} if joint_ranking else {}
-            query_results_list = await self.vector_tools.search_many(
+            search_coro = self.vector_tools.search_many(
                 queries=queries,
                 document_type=None,
                 top_k=candidate_limit if joint_ranking else self.top_k,
                 score_threshold=0.2,
                 **search_options,
             )
+            if state.conversation_evidence:
+                query_results_list, previous_evidence = await asyncio.gather(
+                    search_coro,
+                    self.vector_tools.retain_current_chunks(state.conversation_evidence),
+                )
+            else:
+                query_results_list = await search_coro
+                previous_evidence = []
             for query, query_results in zip(queries, query_results_list, strict=True):
                 merged_results = self._merge_results(merged_results, query_results, query)
 
@@ -269,11 +277,6 @@ class RetrievalNode:
                 queries[0]
                 if follow_up
                 else (queries[1] if len(queries) > 1 else queries[0])
-            )
-            previous_evidence = (
-                await self.vector_tools.retain_current_chunks(state.conversation_evidence)
-                if state.conversation_evidence
-                else []
             )
             carry_follow_up = (
                 follow_up

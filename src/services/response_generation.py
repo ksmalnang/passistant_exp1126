@@ -368,8 +368,7 @@ class GroundedAnswerEditor:
         """Return the draft with unsupported sentences removed or rewritten."""
         if not draft.strip() or not excerpts:
             return draft
-        text = "\n\n".join(excerpts)[: self._MAX_EXCERPT_CHARS]
-        prompt = self._prompt.replace("{excerpts}", text).replace("{draft}", draft)
+        prompt = self._build_prompt(draft, excerpts)
         try:
             llm = self._get_llm()
             if llm is None:
@@ -380,6 +379,26 @@ class GroundedAnswerEditor:
             return draft
         edited = str(response.content).strip()
         return edited or draft
+
+    async def aedit(self, draft: str, excerpts: list[str]) -> str:
+        """Async variant of edit() that avoids blocking the event loop."""
+        if not draft.strip() or not excerpts:
+            return draft
+        prompt = self._build_prompt(draft, excerpts)
+        try:
+            llm = self._get_llm()
+            if llm is None:
+                return draft
+            response = await llm.ainvoke(prompt)
+        except Exception as exc:
+            logger.warning("Grounding edit failed; returning the draft: %s", exc)
+            return draft
+        edited = str(response.content).strip()
+        return edited or draft
+
+    def _build_prompt(self, draft: str, excerpts: list[str]) -> str:
+        text = "\n\n".join(excerpts)[: self._MAX_EXCERPT_CHARS]
+        return self._prompt.replace("{excerpts}", text).replace("{draft}", draft)
 
     def _get_llm(self) -> InvokableLLM | None:
         if self._llm is None:
@@ -434,27 +453,59 @@ class ResponseGenerationService:
             if self._editor is not None:
                 excerpts = [str(chunk.get("text") or "") for chunk in cited_chunks]
                 content = self._editor.edit(content, [text for text in excerpts if text])
-            response_content, active_citations = self._process_citations(
-                content=content,
-                citations=citations,
-            )
-            response_content = self._output_guard.filter_response(response_content)
-            return {
-                "draft_response": response_content,
-                "messages": [AIMessage(content=response_content)],
-                "turn_count": state.turn_count + 1,
-                "citations": active_citations,
-                "conversation_evidence": state.retrieved_chunks,
-            }
+            return self._finalize_response(state, content, citations)
         except Exception as exc:
             logger.error("Response generation failed: %s", exc)
-            return {
-                "draft_response": "I apologize, but I encountered an error processing your request. Please try again.",
-                "messages": [
-                    AIMessage(content="I apologize, but I encountered an error. Please try again.")
-                ],
-                "error": str(exc),
-            }
+            return self._error_response(exc)
+
+    async def agenerate(self, state: AgentState) -> dict[str, Any]:
+        """Generate a response update asynchronously without blocking the event loop."""
+        try:
+            cited_chunks = self._citation_builder.with_citation_ids(state.retrieved_chunks)
+            context = self._context_builder.build(state, cited_chunks)
+            citations = self._citation_builder.build(cited_chunks)
+            response = await self._ainvoke_response_llm(state, context, cited_chunks)
+            content = str(response.content)
+            if self._editor is not None:
+                excerpts = [str(chunk.get("text") or "") for chunk in cited_chunks]
+                content = await self._editor.aedit(content, [text for text in excerpts if text])
+            return self._finalize_response(state, content, citations)
+        except Exception as exc:
+            logger.error("Response generation failed: %s", exc)
+            return self._error_response(exc)
+
+    def _finalize_response(
+        self,
+        state: AgentState,
+        content: str,
+        citations: list[Citation],
+    ) -> dict[str, Any]:
+        response_content, active_citations = self._process_citations(
+            content=content,
+            citations=citations,
+        )
+        response_content = self._output_guard.filter_response(response_content)
+        return {
+            "draft_response": response_content,
+            "messages": [AIMessage(content=response_content)],
+            "turn_count": state.turn_count + 1,
+            "citations": active_citations,
+            "conversation_evidence": state.retrieved_chunks,
+        }
+
+    def _error_response(self, exc: Exception) -> dict[str, Any]:
+        return {
+            "draft_response": "I apologize, but I encountered an error processing your request. Please try again.",
+            "messages": [
+                AIMessage(content="I apologize, but I encountered an error. Please try again.")
+            ],
+            "error": str(exc),
+        }
+
+    def _build_llm_messages(self, state: AgentState, context: str) -> list[Any]:
+        prompt = self._system_prompt or RESPONSE_SYSTEM_PROMPT
+        system_msg = SystemMessage(content=prompt.format(context=context))
+        return [system_msg] + list(state.messages[-10:])
 
     def _invoke_response_llm(
         self,
@@ -469,10 +520,22 @@ class ResponseGenerationService:
         if self._llm is None:
             return AIMessage(content=self._build_fallback_response(state, context, chunks))
 
-        prompt = self._system_prompt or RESPONSE_SYSTEM_PROMPT
-        system_msg = SystemMessage(content=prompt.format(context=context))
-        messages = [system_msg] + list(state.messages[-10:])
-        return self._llm.invoke(messages)
+        return self._llm.invoke(self._build_llm_messages(state, context))
+
+    async def _ainvoke_response_llm(
+        self,
+        state: AgentState,
+        context: str,
+        chunks: list[dict[str, Any]],
+    ) -> Any:
+        """Asynchronously invoke the configured LLM or fall back to deterministic output."""
+        if self._llm is None:
+            self._llm = self._llm_provider()
+
+        if self._llm is None:
+            return AIMessage(content=self._build_fallback_response(state, context, chunks))
+
+        return await self._llm.ainvoke(self._build_llm_messages(state, context))
 
     def _build_fallback_response(
         self,

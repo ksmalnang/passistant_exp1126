@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from types import SimpleNamespace
 from typing import Any
 
@@ -9,12 +10,14 @@ import pytest
 
 from src.eval.models import OpenRouterSettings
 from src.eval.openrouter import (
+    InsufficientCreditsError,
     OpenRouterClient,
     OpenRouterEmbeddings,
     OpenRouterRagasLLM,
     Usage,
     UsageTrackingChatModel,
     _is_retryable,
+    is_insufficient_credits_error,
 )
 
 
@@ -155,6 +158,68 @@ async def test_usage_tracking_chat_model_counts_ainvoke() -> None:
 
 
 class _HttpError(Exception):
-    def __init__(self, status_code: int):
-        super().__init__(f"HTTP {status_code}")
+    def __init__(self, status_code: int, message: str | None = None):
+        super().__init__(message or f"HTTP {status_code}")
         self.status_code = status_code
+
+
+def test_insufficient_credits_error_detection() -> None:
+    assert is_insufficient_credits_error(_HttpError(402)) is True
+    assert is_insufficient_credits_error(RuntimeError("Error code: 402 - Insufficient credits"))
+    assert is_insufficient_credits_error(_HttpError(429)) is False
+
+
+def test_client_fails_fast_on_402_and_blocks_subsequent_calls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = OpenRouterClient(OpenRouterSettings(api_key="test"))
+    monkeypatch.setattr(client, "_wait_for_slot", lambda: None)
+
+    calls = {"count": 0}
+
+    def out_of_credits() -> str:
+        calls["count"] += 1
+        raise _HttpError(402, "Insufficient credits")
+
+    with pytest.raises(InsufficientCreditsError, match="Insufficient credits"):
+        client._request(out_of_credits, kind="chat", model="m")
+    assert calls["count"] == 1
+    assert client.credits_exhausted is not None
+
+    with pytest.raises(InsufficientCreditsError):
+        client._request(out_of_credits, kind="chat", model="m")
+    assert calls["count"] == 1
+
+
+def test_client_aborts_immediately_when_stop_event_is_set() -> None:
+    stop = threading.Event()
+    stop.set()
+    client = OpenRouterClient(OpenRouterSettings(api_key="test"), stop_event=stop)
+
+    calls = {"count": 0}
+
+    def never_called() -> str:
+        calls["count"] += 1
+        return "ok"
+
+    with pytest.raises(InterruptedError):
+        client._request(never_called, kind="chat", model="m")
+    assert calls["count"] == 0
+
+
+async def test_usage_tracking_chat_model_reports_credits_exhausted() -> None:
+    seen: list[str] = []
+
+    class _BrokeModel:
+        async def ainvoke(self, _messages: Any, **_kwargs: Any) -> Any:
+            raise _HttpError(402, "Payment Required: insufficient credits")
+
+    tracked = UsageTrackingChatModel(
+        _BrokeModel(),
+        Usage(),
+        on_credits_exhausted=seen.append,
+    )
+    with pytest.raises(_HttpError):
+        await tracked.ainvoke([])
+    assert len(seen) == 1
+    assert "insufficient credits" in seen[0].lower()

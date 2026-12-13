@@ -1,12 +1,16 @@
 """BM25 vector helpers for Qdrant hybrid retrieval."""
 
 import re
+import threading
 from typing import Any
 
 from qdrant_client.http.models import SparseVector
 
 BM25_MODEL_NAME = "Qdrant/bm25"
 BM25_DISABLE_STEMMER = False
+
+_BM25_EMBEDDERS: dict[tuple[str, bool], Any] = {}
+_BM25_LOCK = threading.Lock()
 
 
 class BM25VectorOperations:
@@ -23,22 +27,32 @@ class BM25VectorOperations:
         return f"{self._BM25_MODEL_NAME}|disable_stemmer={self._BM25_DISABLE_STEMMER}"
 
     def _get_bm25_text_embedder(self) -> Any:
-        """Create the BM25 encoder lazily to keep startup cheap."""
+        """Create and share the process-wide BM25 encoder so startup warm-up is reused."""
         embedder = getattr(self, "_bm25_text_embedder", None)
-        if embedder is None:
-            try:
-                from fastembed.sparse import SparseTextEmbedding
-            except ImportError as exc:
-                raise RuntimeError(
-                    "FastEmbed BM25 support is not installed. Install qdrant-client[fastembed]."
-                ) from exc
+        if embedder is not None:
+            return embedder
 
-            # Avoid English-specific stemming assumptions for mixed-language corpora.
-            embedder = SparseTextEmbedding(
-                model_name=self._BM25_MODEL_NAME,
-                disable_stemmer=self._BM25_DISABLE_STEMMER,
-            )
-            self._bm25_text_embedder = embedder
+        key = (self._BM25_MODEL_NAME, self._BM25_DISABLE_STEMMER)
+        embedder = _BM25_EMBEDDERS.get(key)
+        if embedder is None:
+            with _BM25_LOCK:
+                embedder = _BM25_EMBEDDERS.get(key)
+                if embedder is None:
+                    try:
+                        from fastembed.sparse import SparseTextEmbedding
+                    except ImportError as exc:
+                        raise RuntimeError(
+                            "FastEmbed BM25 support is not installed. "
+                            "Install qdrant-client[fastembed]."
+                        ) from exc
+
+                    # Avoid English-specific stemming assumptions for mixed-language corpora.
+                    embedder = SparseTextEmbedding(
+                        model_name=self._BM25_MODEL_NAME,
+                        disable_stemmer=self._BM25_DISABLE_STEMMER,
+                    )
+                    _BM25_EMBEDDERS[key] = embedder
+        self._bm25_text_embedder = embedder
         return embedder
 
     def _build_bm25_vector(self, text: str, *, is_query: bool = False) -> SparseVector | None:

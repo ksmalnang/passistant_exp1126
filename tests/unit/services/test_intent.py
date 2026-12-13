@@ -252,3 +252,11 @@ async def test_unit_006_unspaced_matakuliah_and_drilldown_guidance() -> None:
     assert decision.calls == 0
     assert "table" in INTENT_LABELS["query_document"].lower()
     assert "Pilihan 2" in ROUTER_INTENT_PROMPT
+
+
+def test_unit_006_intent_classifier_defaults_to_non_reasoning_rewrite_client() -> None:
+    """Fallback intent classification defaults to the fast non-reasoning rewrite client."""
+    from src.clients.llm import get_rewrite_llm
+
+    classifier = IntentClassifier()
+    assert classifier._llm_provider is get_rewrite_llm

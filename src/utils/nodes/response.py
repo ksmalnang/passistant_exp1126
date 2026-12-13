@@ -41,7 +41,7 @@ class ResponseNode:
                 service_kwargs["llm_provider"] = llm_provider
             self._service = ResponseGenerationService(**service_kwargs)
 
-    def run(self, state: AgentState) -> dict:
+    async def run(self, state: AgentState) -> dict:
         """
         Generate response based on current state.
 
@@ -52,7 +52,7 @@ class ResponseNode:
             State updates with generated response
         """
         try:
-            return self._service.generate(state)
+            return await self._service.agenerate(state)
         except Exception as exc:
             logger.error("Response generation failed: %s", exc)
             return {

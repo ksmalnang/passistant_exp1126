@@ -12,7 +12,7 @@ from src.clients import get_decision_client
 from src.clients.decision import (
     JevDecisionClient,
 )
-from src.clients.llm import get_llm
+from src.clients.llm import get_rewrite_llm
 from src.config import get_settings
 from src.services.contracts import InvokableLLM, LLMProvider
 from src.utils.nodes.prompts import ROUTER_INTENT_PROMPT
@@ -258,7 +258,7 @@ class JevIntentClassifier:
     def __init__(
         self,
         decision_client: JevDecisionClient | None = None,
-        llm_provider: LLMProvider = get_llm,
+        llm_provider: LLMProvider = get_rewrite_llm,
         *,
         confidence_threshold: float | None = None,
     ) -> None:
@@ -426,7 +426,7 @@ class IntentClassifier:
 
     def __init__(
         self,
-        llm_provider: LLMProvider = get_llm,
+        llm_provider: LLMProvider = get_rewrite_llm,
         *,
         decision_client: JevDecisionClient | None = None,
         confidence_threshold: float | None = None,

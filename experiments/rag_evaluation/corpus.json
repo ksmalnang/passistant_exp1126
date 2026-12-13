@@ -1,5 +1,5 @@
 {
-  "version": "b5-kb-v1",
+  "version": "rag-eval-kb-v1",
   "scope": "Empat PDF di .agent/assets/kb yang didaftarkan oleh scripts/build_kb_index.py. Identitas koleksi aktif diperiksa saat pelaksanaan.",
   "documents": [
     {

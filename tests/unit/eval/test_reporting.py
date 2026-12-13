@@ -108,3 +108,31 @@ def test_metric_failed_on_every_sample_is_still_reported(tmp_path: Path) -> None
     )
     header = write_report(report, config)["csv"].read_text(encoding="utf-8").splitlines()[0]
     assert "faithfulness" in header
+
+
+def test_aggregate_excludes_pipeline_failure_from_metric_columns(tmp_path: Path) -> None:
+    ok = _result("q_001", question_type="simple", faithfulness=1.0)
+    failed = SampleResult(
+        sample=DatasetSample(
+            id="q_002",
+            user_input="Question q_002?",
+            reference="Reference answer.",
+            metadata={"question_type": "multi_doc", "topic": "skripsi"},
+        ),
+        response="",
+        retrieved_contexts=[],
+        failures={"pipeline": "timeout", "faithfulness": "Skipped due to pipeline failure"},
+    )
+    report = _report([ok, failed])
+
+    assert "pipeline" not in report["aggregate"]["metrics"]
+    assert report["aggregate"]["metrics"]["faithfulness"] == {"mean": 1.0, "scored": 1}
+
+    config = EvaluationConfig(
+        dataset_path=Path("tests/fixtures/example.jsonl"),
+        output_dir=tmp_path,
+        run_name="run3",
+    )
+    rows = list(csv.DictReader(write_report(report, config)["csv"].open(encoding="utf-8")))
+    assert "pipeline" not in rows[0]
+    assert "pipeline" in rows[1]["failed_metrics"]

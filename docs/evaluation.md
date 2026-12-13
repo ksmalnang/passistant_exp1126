@@ -4,7 +4,7 @@ Panduan membuat testset, menjalankan evaluasi RAGAS, dan membandingkan strategi 
 pada pipeline PASsistant. OpenRouter dipakai sebagai penyedia LLM untuk pembuatan testset
 maupun penilaian (judge).
 
-Untuk mengisi tabel evaluasi skripsi, gunakan [paket Bab V](../experiments/b5/README.md).
+Untuk mengisi tabel evaluasi skripsi, gunakan [paket evaluasi RAG](../experiments/rag_evaluation/README.md).
 Paket ini menyediakan contoh testset tulisan tangan, pemeriksaan offline, dan prosedur
 capture serta penilaian manual.
 
@@ -169,9 +169,18 @@ bisa direproduksi tanpa memanggil pipeline lagi.
 
 ### Live
 
-Menjalankan seluruh pipeline RAG untuk setiap pertanyaan: retrieval dari Qdrant lalu response
-generation. Live mode membutuhkan LLM aplikasi (`OPENAI_API_KEY`) dan Qdrant; jika LLM tidak
-tersedia, evaluasi berhenti dengan pesan jelas alih-alih menilai jawaban fallback.
+Menjalankan pipeline retrieval dari Qdrant lalu response generation untuk setiap pertanyaan
+(tanpa `RouterNode` agar evaluasi berfokus pada kualitas retrieval dan generasi jawaban; untuk
+capture workflow LangGraph penuh beserta routing dan skenario multi-turn, gunakan
+`scripts/rag_evaluation.py`). Live mode membutuhkan LLM aplikasi (`OPENAI_API_KEY`) dan Qdrant;
+jika LLM tidak tersedia, evaluasi berhenti dengan pesan jelas alih-alih menilai jawaban fallback.
+
+Konteks yang dikirim ke judge RAGAS (`retrieved_contexts`) diselaraskan dengan chunk yang lolos
+filter generator (`CitationBuilder`, termasuk penyaringan chunk berskor negatif dan batas window
+`top_k`), sedangkan metadata chunk mentah tetap disimpan di `retrieved_chunks`. Bila retrieval
+menghasilkan 0 chunk, mode live memakai pesan fallback deterministik workflow tanpa memanggil LLM
+generator. Sampel yang mengalami galat retrieval atau generasi dicatat pada `failures.pipeline`
+dan dilewati saat penilaian judge agar tidak mengotori rata-rata skor.
 
 ```bash
 uv run ragas-eval evaluate --dataset testset.jsonl --mode live --top-k 8
@@ -283,6 +292,9 @@ uv run ragas-eval evaluate --dataset testset.jsonl --mode live
 
 # Override strategi dan kedalaman retrieval
 uv run ragas-eval evaluate --dataset testset.jsonl --mode live --strategy rrf --top-k 8
+
+# Melanjutkan evaluasi yang terhenti (Ctrl+C atau saldo OpenRouter habis)
+uv run ragas-eval evaluate --dataset testset.jsonl --mode live --resume src/eval/reports/<run>.checkpoint.jsonl
 ```
 
 | Flag | Default | Keterangan |
@@ -291,6 +303,7 @@ uv run ragas-eval evaluate --dataset testset.jsonl --mode live --strategy rrf --
 | `--mode` | `fixture` | `fixture` (butuh `--fixture`) atau `live` |
 | `--fixture` | — | Responses JSON `{id: {response, retrieved_contexts}}` |
 | `--run-name` | `YYYYMMDD_HHMMSS_<dataset>` | Nama dasar file laporan |
+| `--resume` | — | Path `.checkpoint.jsonl` untuk melanjutkan run yang terhenti tanpa mengulang sampel yang sudah selesai |
 | `--output-dir` | `src/eval/reports` | Direktori laporan |
 | `--strategy` | dari `.env` | Override `RETRIEVAL_STRATEGY` untuk run ini |
 | `--top-k` | dari `.env` | Override `RETRIEVAL_TOP_K` |
@@ -298,6 +311,14 @@ uv run ragas-eval evaluate --dataset testset.jsonl --mode live --strategy rrf --
 
 `--strategy` dan `--top-k` di-set sebelum konfigurasi aplikasi dibaca, jadi keduanya benar-benar
 mengubah retrieval untuk run tersebut.
+
+Evaluasi diproses **per sampel** dengan checkpoint append-only (`<run>.checkpoint.jsonl`) yang
+di-`flush()` setelah tiap tahap berhasil, serta penulisan laporan `.json`/`.csv`/`.md` secara
+*atomic*. Jika OpenRouter mengembalikan HTTP `402` (saldo habis), proses langsung berhenti tanpa
+mengirim sisa sampel (*fail-fast*) dan menulis laporan parsial (`status: "insufficient_credits"`).
+Tekan `Ctrl+C` satu kali untuk berhenti rapi dan menulis laporan parsial (`status: "interrupted"`),
+atau tekan `Ctrl+C` kedua kalinya untuk keluar paksa (sampel selesai tetap aman di checkpoint).
+File `.checkpoint.jsonl` dihapus otomatis setelah seluruh sampel tuntas.
 
 ### compare
 
@@ -471,7 +492,6 @@ berada di `.tmp_probe/chunking_comparison/`; panggilan API tetap dapat berbayar.
 |---|---|---|
 | `OPENAI_API_KEY` | — | Kunci OpenRouter yang dibaca aplikasi; **wajib** untuk `--mode live` dan `build-dataset` |
 | `OPENAI_BASE_URL` | `https://openrouter.ai/api/v1` | Base URL OpenRouter |
-| `LLM_PROVIDER` | — | Endpoint provider OpenRouter untuk LLM aplikasi (dipisah koma) |
 | `EMBEDDING_PROVIDER` | `deepinfra` | Endpoint provider OpenRouter untuk embedding |
 | `LLM_PROVIDER` | — | Batasi model utama ke endpoint provider OpenRouter tertentu (mis. `baidu/fp8`), dipisah koma; kosong memakai routing bawaan |
 | `QUERY_REWRITE_PROVIDER` | — | Batasi model query-rewrite ke endpoint provider-nya sendiri; kosong memakai routing bawaan |
@@ -499,17 +519,22 @@ berada di `.tmp_probe/chunking_comparison/`; panggilan API tetap dapat berbayar.
 
 ```text
 src/eval/
-├── __init__.py      # Memasang shim kompatibilitas RAGAS
-├── _compat.py       # Shim impor langchain-community
-├── models.py        # Tipe data testset, hasil, config, run context
-├── dataset.py       # Baca/validasi/tulis JSONL + statistik
-├── generate.py      # Sampling chunk + generate testset + sidecar responses
-├── openrouter.py    # Transport OpenRouter + adaptor LLM/embedding RAGAS
-├── pipeline.py      # Jalankan pipeline live atau baca file responses
-├── evaluate.py      # Tiga metrik RAGAS + scoring
-├── reporting.py     # Tulis laporan JSON/CSV/Markdown
-├── compare.py       # Perbandingan laporan + sweep strategi
-└── cli.py           # CLI `python -m src.eval`
+├── __init__.py          # Memasang shim kompatibilitas RAGAS
+├── __main__.py          # Entry point `python -m src.eval`
+├── _compat.py           # Shim impor langchain-community
+├── models.py            # Tipe data testset, hasil, config, run context
+├── dataset.py           # Baca/validasi/tulis JSONL + statistik
+├── checkpoint.py        # Checkpoint append-only JSONL dan pemulihan --resume
+├── citations.py         # Verifikasi kutipan reference_contexts terhadap korpus Qdrant
+├── retrieval_recall.py  # Perhitungan deterministic passage recall berbasis span OCR
+├── progress.py          # Logging progres [i/n] dan heartbeat generasi testset
+├── generate.py          # Sampling chunk + generate testset + sidecar responses
+├── openrouter.py        # Transport OpenRouter + adaptor LLM/embedding RAGAS
+├── pipeline.py          # Jalankan pipeline live atau baca file responses
+├── evaluate.py          # Tiga metrik RAGAS + scoring
+├── reporting.py         # Tulis laporan JSON/CSV/Markdown
+├── compare.py           # Perbandingan laporan + sweep strategi
+└── cli.py               # CLI `python -m src.eval`
 ```
 
 Tes unit ada di `tests/unit/eval/`.
@@ -557,11 +582,14 @@ statement yang bisa diekstrak. Nilai `null` tidak dihitung dalam `mean`; detailn
 File `.exe` di `.venv/Scripts/` sedang dipakai proses lain (biasanya server API). Hentikan
 proses tersebut, lalu ulangi.
 
-### Proses terasa hang
+### Proses terasa hang atau kredit habis di tengah jalan
 
 Evaluasi menunggu balasan OpenRouter. Setiap request dibatasi pacing dan di-retry otomatis
-(`--min-interval`, `--jitter`, `--max-retries`, `--backoff`). `Ctrl+C` langsung menghentikan
-proses beserta thread yang sedang menunggu.
+(`--min-interval`, `--jitter`, `--max-retries`, `--backoff`). Pada `evaluate`, tekan `Ctrl+C`
+sekali untuk berhenti rapi dan menyimpan laporan parsial + `.checkpoint.jsonl` (atau tekan `Ctrl+C`
+kedua kali untuk keluar paksa). Jika kredit OpenRouter habis (HTTP `402`), run otomatis berhenti
+segera dan menyimpan progres yang sudah berhasil. Setelah siap, lanjutkan dengan perintah `--resume`
+yang dicetak di ringkasan CLI.
 
 ### Live mode gagal / tidak menemukan konteks
 

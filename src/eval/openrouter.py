@@ -7,6 +7,7 @@ import logging
 import random
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from typing import Any
 
@@ -30,6 +31,40 @@ _RETRYABLE_MESSAGES = (
     "timeout",
     "connection",
 )
+
+
+_CREDITS_EXHAUSTED_MESSAGES = (
+    "insufficient credits",
+    "payment required",
+    "error code: 402",
+    "http 402",
+)
+
+
+class InsufficientCreditsError(RuntimeError):
+    """Raised when OpenRouter rejects a request because account credits are exhausted."""
+
+
+def is_insufficient_credits_text(message: str) -> bool:
+    """Return True when an error message indicates HTTP 402 / insufficient credits."""
+    lowered = message.lower()
+    return any(token in lowered for token in _CREDITS_EXHAUSTED_MESSAGES)
+
+
+def is_insufficient_credits_error(exc: BaseException) -> bool:
+    """Detect HTTP 402 / insufficient-credit errors across wrapped exception chains."""
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, InsufficientCreditsError):
+            return True
+        if getattr(current, "status_code", None) == 402:
+            return True
+        if is_insufficient_credits_text(str(current)):
+            return True
+        current = current.__cause__ or current.__context__
+    return False
 
 
 @dataclass
@@ -78,16 +113,42 @@ class Usage:
         payload["cost_usd"] = round(self.cost_usd, 6)
         return payload
 
+    @classmethod
+    def from_dict(cls, payload: dict[str, Any] | None) -> Usage:
+        if not isinstance(payload, dict):
+            return cls()
+        return cls(
+            chat_requests=int(payload.get("chat_requests") or 0),
+            embedding_requests=int(payload.get("embedding_requests") or 0),
+            prompt_tokens=int(payload.get("prompt_tokens") or 0),
+            completion_tokens=int(payload.get("completion_tokens") or 0),
+            total_tokens=int(payload.get("total_tokens") or 0),
+            cost_usd=float(payload.get("cost_usd") or 0.0),
+        )
+
 
 class OpenRouterClient:
     """OpenAI-compatible client with request pacing, retries, and usage accounting."""
 
-    def __init__(self, settings: OpenRouterSettings, usage: Usage | None = None):
+    def __init__(
+        self,
+        settings: OpenRouterSettings,
+        usage: Usage | None = None,
+        stop_event: threading.Event | None = None,
+    ):
         self._settings = settings
         self._client = OpenAI(api_key=settings.api_key, base_url=settings.base_url)
         self._lock = threading.Lock()
         self._last_request_at = 0.0
+        self._stop_event = stop_event
+        self.credits_exhausted: str | None = None
+        self.interrupted = False
         self.usage = usage if usage is not None else Usage()
+
+    def mark_credits_exhausted(self, detail: str) -> None:
+        """Record an out-of-credits failure so subsequent requests abort immediately."""
+        if self.credits_exhausted is None:
+            self.credits_exhausted = detail
 
     def chat(
         self,
@@ -140,10 +201,15 @@ class OpenRouterClient:
 
     def _request(self, call: Any, *, kind: str, model: str) -> Any:
         for attempt in range(1, self._settings.max_retries + 1):
+            self._abort_if_stopped()
             self._wait_for_slot()
+            self._abort_if_stopped()
             try:
                 return call()
             except Exception as exc:
+                if is_insufficient_credits_error(exc):
+                    self.mark_credits_exhausted(str(exc))
+                    raise InsufficientCreditsError(str(exc)) from exc
                 if attempt == self._settings.max_retries or not _is_retryable(exc):
                     raise
                 delay = self._settings.backoff_base_seconds * (2 ** (attempt - 1))
@@ -157,16 +223,32 @@ class OpenRouterClient:
                     exc,
                     delay,
                 )
-                time.sleep(delay)
+                self._sleep(delay)
         raise AssertionError("unreachable: retry loop always returns or raises")
+
+    def _abort_if_stopped(self) -> None:
+        if self.credits_exhausted is not None:
+            raise InsufficientCreditsError(self.credits_exhausted)
+        if self._stop_event is not None and self._stop_event.is_set():
+            self.interrupted = True
+            raise InterruptedError("Evaluation interrupted")
+
+    def _sleep(self, seconds: float) -> None:
+        if self._stop_event is not None:
+            if self._stop_event.wait(seconds):
+                self.interrupted = True
+                raise InterruptedError("Evaluation interrupted")
+            return
+        time.sleep(seconds)
 
     def _wait_for_slot(self) -> None:
         with self._lock:
+            self._abort_if_stopped()
             delay = self._settings.min_interval_seconds
             delay += random.uniform(0.0, self._settings.jitter_seconds)
             wait = self._last_request_at + delay - time.perf_counter()
             if wait > 0:
-                time.sleep(wait)
+                self._sleep(wait)
             self._last_request_at = time.perf_counter()
 
 
@@ -281,15 +363,33 @@ class OpenRouterEmbeddings(BaseRagasEmbeddings):
 class UsageTrackingChatModel:
     """Record token usage from a LangChain chat model without altering it."""
 
-    def __init__(self, model: Any, usage: Usage):
+    def __init__(
+        self,
+        model: Any,
+        usage: Usage,
+        on_credits_exhausted: Callable[[str], None] | None = None,
+    ):
         self._model = model
         self._usage = usage
+        self._on_credits_exhausted = on_credits_exhausted
 
     def invoke(self, messages: Any, **kwargs: Any) -> Any:
-        return self._record(self._model.invoke(messages, **kwargs))
+        try:
+            return self._record(self._model.invoke(messages, **kwargs))
+        except Exception as exc:
+            self._notify_if_credits_exhausted(exc)
+            raise
 
     async def ainvoke(self, messages: Any, **kwargs: Any) -> Any:
-        return self._record(await self._model.ainvoke(messages, **kwargs))
+        try:
+            return self._record(await self._model.ainvoke(messages, **kwargs))
+        except Exception as exc:
+            self._notify_if_credits_exhausted(exc)
+            raise
+
+    def _notify_if_credits_exhausted(self, exc: Exception) -> None:
+        if self._on_credits_exhausted is not None and is_insufficient_credits_error(exc):
+            self._on_credits_exhausted(str(exc))
 
     def _record(self, message: Any) -> Any:
         metadata = getattr(message, "usage_metadata", None)
