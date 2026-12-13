@@ -56,11 +56,16 @@ def append_checkpoint(
 def load_checkpoint(path: Path) -> tuple[dict[str, dict[str, Any]], dict[str, Any] | None]:
     """Load checkpoint records keyed by sample id plus the latest cumulative usage.
 
-    A truncated final line from an abrupt termination is ignored with a warning
-    so previously flushed samples remain recoverable.
+    Supports both append-only `.checkpoint.jsonl` files and completed `.json`
+    evaluation reports (retrying any sample that recorded a `pipeline` failure).
+    A truncated final line in JSONL from an abrupt termination is ignored with a
+    warning so previously flushed samples remain recoverable.
     """
     if not path.exists():
         raise FileNotFoundError(f"Checkpoint file not found: {path}")
+
+    if path.suffix == ".json":
+        return _load_report_as_checkpoint(path)
 
     raw_lines = [line for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
     records: dict[str, dict[str, Any]] = {}
@@ -82,6 +87,34 @@ def load_checkpoint(path: Path) -> tuple[dict[str, dict[str, Any]], dict[str, An
             last_usage = row["run_usage"]
 
     return records, last_usage
+
+
+def _load_report_as_checkpoint(
+    path: Path,
+) -> tuple[dict[str, dict[str, Any]], dict[str, Any] | None]:
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(payload, dict) or not isinstance(payload.get("samples"), list):
+        raise ValueError(f"{path} is not a valid evaluation report")
+
+    records: dict[str, dict[str, Any]] = {}
+    for sample in payload["samples"]:
+        if not isinstance(sample, dict) or not isinstance(sample.get("id"), str):
+            continue
+        failures = sample.get("failures") or {}
+        if "pipeline" in failures:
+            continue
+        records[sample["id"]] = {
+            "id": sample["id"],
+            "user_input": sample.get("user_input", ""),
+            "response": sample.get("response", ""),
+            "retrieved_contexts": list(sample.get("retrieved_contexts") or []),
+            "retrieved_chunks": list(sample.get("retrieved_chunks") or []),
+            "scores": dict(sample.get("scores") or {}),
+            "failures": dict(failures),
+            "scored": True,
+        }
+    usage = payload.get("usage")
+    return records, usage if isinstance(usage, dict) else None
 
 
 def validate_checkpoint_samples(

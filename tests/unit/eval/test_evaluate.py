@@ -518,6 +518,78 @@ def test_checkpoint_loader_ignores_truncated_trailing_line(tmp_path: Path) -> No
     assert records["q_001"]["scores"] == {"faithfulness": 0.9}
 
 
+async def test_run_evaluation_resumes_from_json_report_retrying_pipeline_failures(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dataset_path, _ = _write_fixture_inputs(tmp_path, count=2)
+    report_path = tmp_path / "reports" / "partial_report.json"
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    report_path.write_text(
+        json.dumps(
+            {
+                "usage": {"chat_requests": 4, "total_tokens": 200, "cost_usd": 0.01},
+                "samples": [
+                    {
+                        "id": "q_001",
+                        "user_input": "Pertanyaan 1?",
+                        "response": "Jawaban 1",
+                        "retrieved_contexts": ["ctx 1"],
+                        "retrieved_chunks": [],
+                        "scores": {"faithfulness": 1.0},
+                        "failures": {},
+                    },
+                    {
+                        "id": "q_002",
+                        "user_input": "Pertanyaan 2?",
+                        "response": "",
+                        "retrieved_contexts": [],
+                        "retrieved_chunks": [],
+                        "scores": {},
+                        "failures": {"pipeline": "403 Key limit exceeded"},
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    retried: list[str] = []
+
+    class FakeLivePipeline:
+        def __init__(self, **_: Any) -> None:
+            pass
+
+        def initialize(self) -> None:
+            pass
+
+        async def run_one(self, sample: DatasetSample) -> SampleResult:
+            retried.append(sample.id)
+            return SampleResult(sample=sample, response="Jawaban 2", retrieved_contexts=["ctx 2"])
+
+    async def fake_aevaluate(*, dataset: Any, **_: Any) -> _FakeOutcome:
+        return _FakeOutcome(dataset=dataset, scores=[{"faithfulness": 0.5}])
+
+    monkeypatch.setattr("src.eval.evaluate._index_info", lambda *_, **__: ("col", 10, None))
+    monkeypatch.setattr("src.eval.evaluate.LivePipeline", FakeLivePipeline)
+    monkeypatch.setattr("ragas.aevaluate", fake_aevaluate)
+
+    report = await run_evaluation(
+        EvaluationConfig(
+            dataset_path=dataset_path,
+            mode="live",
+            output_dir=tmp_path / "reports",
+            resume_from=report_path,
+            openrouter=OpenRouterSettings(api_key="test-key"),
+        )
+    )
+
+    assert retried == ["q_002"]
+    assert report["run"]["name"] == "partial_report"
+    assert report["run"]["status"] == "completed"
+    assert report["aggregate"]["metrics"]["faithfulness"] == {"mean": 0.75, "scored": 2}
+
+
 def test_cli_parses_resume_flag_and_two_stage_interrupt_handler(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

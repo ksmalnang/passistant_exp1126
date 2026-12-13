@@ -165,7 +165,9 @@ class _HttpError(Exception):
 
 def test_insufficient_credits_error_detection() -> None:
     assert is_insufficient_credits_error(_HttpError(402)) is True
+    assert is_insufficient_credits_error(_HttpError(403, "Key limit exceeded")) is True
     assert is_insufficient_credits_error(RuntimeError("Error code: 402 - Insufficient credits"))
+    assert is_insufficient_credits_error(RuntimeError("Error code: 403 - Key limit exceeded"))
     assert is_insufficient_credits_error(_HttpError(429)) is False
 
 

@@ -36,30 +36,33 @@ _RETRYABLE_MESSAGES = (
 _CREDITS_EXHAUSTED_MESSAGES = (
     "insufficient credits",
     "payment required",
+    "key limit exceeded",
     "error code: 402",
+    "error code: 403",
     "http 402",
+    "http 403",
 )
 
 
 class InsufficientCreditsError(RuntimeError):
-    """Raised when OpenRouter rejects a request because account credits are exhausted."""
+    """Raised when OpenRouter rejects a request because credits or key limits are exhausted."""
 
 
 def is_insufficient_credits_text(message: str) -> bool:
-    """Return True when an error message indicates HTTP 402 / insufficient credits."""
+    """Return True when an error message indicates HTTP 402/403 credit or key limit exhaustion."""
     lowered = message.lower()
     return any(token in lowered for token in _CREDITS_EXHAUSTED_MESSAGES)
 
 
 def is_insufficient_credits_error(exc: BaseException) -> bool:
-    """Detect HTTP 402 / insufficient-credit errors across wrapped exception chains."""
+    """Detect HTTP 402/403 credit or key-limit errors across wrapped exception chains."""
     seen: set[int] = set()
     current: BaseException | None = exc
     while current is not None and id(current) not in seen:
         seen.add(id(current))
         if isinstance(current, InsufficientCreditsError):
             return True
-        if getattr(current, "status_code", None) == 402:
+        if getattr(current, "status_code", None) in {402, 403}:
             return True
         if is_insufficient_credits_text(str(current)):
             return True
