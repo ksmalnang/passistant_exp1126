@@ -10,7 +10,7 @@ import os
 from pathlib import Path
 from typing import Any
 
-from src.eval.models import EvaluationConfig, RunContext, SampleResult
+from src.eval.models import EvaluationConfig, RunContext, SampleResult, resolve_output_dir
 
 logger = logging.getLogger(__name__)
 
@@ -73,15 +73,16 @@ def write_report(
 ) -> dict[str, Path]:
     """Write the report atomically as JSON, CSV, and Markdown; return artifact paths."""
     name = report["run"]["name"]
+    output_dir = resolve_output_dir(config.output_dir)
     paths = {
-        "json": config.output_dir / f"{name}.json",
-        "csv": config.output_dir / f"{name}.csv",
-        "markdown": config.output_dir / f"{name}.md",
+        "json": output_dir / f"{name}.json",
+        "csv": output_dir / f"{name}.csv",
+        "markdown": output_dir / f"{name}.md",
     }
     if checkpoint_path is not None:
         paths["checkpoint"] = checkpoint_path
     report["artifacts"] = {key: str(path) for key, path in paths.items()}
-    config.output_dir.mkdir(parents=True, exist_ok=True)
+    output_dir.mkdir(parents=True, exist_ok=True)
 
     _atomic_write_text(paths["json"], json.dumps(report, indent=2, ensure_ascii=False))
     _write_samples_csv(report, paths["csv"])

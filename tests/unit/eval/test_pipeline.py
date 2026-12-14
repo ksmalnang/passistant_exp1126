@@ -23,6 +23,12 @@ def test_strip_citations_removes_markers_and_sources_block() -> None:
     assert cleaned == "Jawabannya 144 SKS ."
 
 
+def test_strip_citations_unwraps_markdown_emphasis() -> None:
+    cleaned = strip_citations("Periode cuti adalah **1 Juli sampai 30 September** [2].")
+
+    assert cleaned == "Periode cuti adalah 1 Juli sampai 30 September ."
+
+
 def test_fixture_mode_uses_response_and_contexts_from_file() -> None:
     results = apply_fixtures(
         [_sample()],

@@ -8,6 +8,33 @@ from pathlib import Path
 from typing import Any, Literal
 
 Mode = Literal["fixture", "live"]
+DEFAULT_OUTPUT_DIR = Path("src/eval/reports")
+DEFAULT_CONCURRENCY = 4
+REPORT_DIR_TIME_FORMAT = "%Y%m%d%H%M"
+
+
+def is_default_reports_dir(output_dir: Path) -> bool:
+    """Return True when ``output_dir`` targets the shared root reports directory."""
+    if output_dir == DEFAULT_OUTPUT_DIR:
+        return True
+    try:
+        default_root = Path(__file__).resolve().parents[2] / DEFAULT_OUTPUT_DIR
+        return output_dir.resolve() == default_root.resolve()
+    except OSError:
+        return False
+
+
+def resolve_output_dir(output_dir: Path, *, now: datetime | None = None) -> Path:
+    """Append a local ``YYYYMMDDHHMM`` subfolder when targeting the shared reports root."""
+    if not is_default_reports_dir(output_dir):
+        return output_dir
+    if now is None:
+        current = datetime.now()
+    elif now.tzinfo is not None:
+        current = now.astimezone()
+    else:
+        current = now
+    return output_dir / f"{current:{REPORT_DIR_TIME_FORMAT}}"
 
 
 @dataclass(frozen=True)
@@ -56,10 +83,11 @@ class EvaluationConfig:
     dataset_path: Path
     mode: Mode = "fixture"
     fixture_path: Path | None = None
-    output_dir: Path = Path("src/eval/reports")
+    output_dir: Path = DEFAULT_OUTPUT_DIR
     run_name: str | None = None
     openrouter: OpenRouterSettings | None = None
     resume_from: Path | None = None
+    concurrency: int = DEFAULT_CONCURRENCY
 
 
 @dataclass(frozen=True)

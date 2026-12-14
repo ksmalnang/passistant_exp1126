@@ -100,7 +100,7 @@ Satu objek JSON per baris:
 
 ```jsonl
 {"id":"q_001","user_input":"syarat daftar sidang skripsi apa aja?","reference":"Mahasiswa harus lulus minimal 138 SKS, sudah menyelesaikan seminar proposal, dan mengisi form pendaftaran sidang di SIAKAD.","reference_contexts":["Mahasiswa dapat mendaftar sidang skripsi apabila telah lulus minimal 138 SKS dan seminar proposal."],"metadata":{"topic":"skripsi","question_type":"multi_doc","answerable":true,"source_doc_ids":["doc_12"],"source_doc_version":"2025-05-12","author":"admin_prodi","dataset_version":"v1"}}
-{"id":"q_002","user_input":"Berapa biaya legalisir ijazah?","reference":"Informasi tidak tersedia dalam dokumen. Bot seharusnya menyarankan menghubungi bagian akademik.","reference_contexts":[],"metadata":{"topic":"alumni","question_type":"simple","answerable":false,"source_doc_ids":[],"source_doc_version":null,"author":"admin_prodi","dataset_version":"v1"}}
+{"id":"q_002","user_input":"Berapa biaya legalisir ijazah?","reference":"Informasi mengenai biaya legalisir ijazah tidak tercantum dalam dokumen yang tersedia. Mahasiswa disarankan menghubungi bagian akademik.","reference_contexts":[],"metadata":{"topic":"alumni","question_type":"simple","answerable":false,"source_doc_ids":[],"source_doc_version":null,"author":"admin_prodi","dataset_version":"v1"}}
 ```
 
 | Field | Tipe | Wajib | Keterangan |
@@ -129,9 +129,11 @@ Field lain bebas dan ikut tersimpan.
 
 ### Pertanyaan yang tidak ada jawabannya
 
-Sertakan pertanyaan dengan `answerable: false`. Kunci jawabannya adalah pesan fallback,
-sehingga bisa dinilai apakah bot berhalusinasi atau jujur mengatakan tidak tahu. Contoh di
-atas (`q_002`) memakai `reference_contexts` kosong.
+Sertakan pertanyaan dengan `answerable: false` dan `reference_contexts` kosong (`[]`). Tulis
+`reference` langsung sebagai isi jawaban fallback yang diharapkan (bukan instruksi meta seperti
+*"Bot seharusnya..."*), sehingga `factual_correctness` menilai secara adil apakah jawaban jujur
+menyatakan informasi tidak tersedia atau justru berhalusinasi. Karena tidak ada kutipan rujukan
+di korpus, `context_recall` otomatis dilewati pada sampel `answerable: false`.
 
 ---
 
@@ -198,10 +200,16 @@ Setiap evaluasi menjalankan tiga metrik RAGAS:
 | `context_recall` | `user_input`, `retrieved_contexts`, `reference` |
 | `factual_correctness(mode=f1)` | `response`, `reference` |
 
-Semua metrik dinilai oleh LLM judge dari OpenRouter. Skor yang gagal dihitung dicatat sebagai
-`null` pada sampel tersebut dan **tidak** dihitung dalam rata-rata; jumlah sampel yang berhasil
-di-scoring dilaporkan pada field `scored`. Metrik yang gagal di **semua** sampel tetap muncul
-dengan `mean: null` dan `scored: 0`, jadi tidak ada metrik yang hilang dari laporan.
+Semua metrik dinilai oleh LLM judge dari OpenRouter (`Faithfulness` dan `ContextRecall` memakai
+`max_retries=3`; `FactualCorrectness(mode="f1")` memakai `atomicity="low", coverage="high"` agar
+seluruh kalimat jawaban tetap tercakup tanpa memecah daftar/poin secara berlebihan). Sebelum dinilai, marker sitasi (`[1]`),
+penekanan Markdown (`**...**`), dan blok sumber di akhir jawaban dibersihkan terlebih dahulu.
+Sampel dengan jawaban kosong atau gagal dihitung dicatat pada `failures` (`null`) dan **tidak**
+dihitung dalam rata-rata; jumlah sampel yang berhasil di-scoring dilaporkan pada field `scored`.
+Pada sampel `answerable: false`, `context_recall` tidak dijalankan sehingga rata-rata retrieval
+recall hanya mencerminkan pertanyaan yang memang memiliki bukti di korpus. Metrik yang gagal di
+**semua** sampel tetap muncul dengan `mean: null` dan `scored: 0`, jadi tidak ada metrik yang
+hilang dari laporan.
 
 ---
 
@@ -294,7 +302,7 @@ uv run ragas-eval evaluate --dataset testset.jsonl --mode live
 uv run ragas-eval evaluate --dataset testset.jsonl --mode live --strategy rrf --top-k 8
 
 # Melanjutkan evaluasi yang terhenti (Ctrl+C atau saldo OpenRouter habis)
-uv run ragas-eval evaluate --dataset testset.jsonl --mode live --resume src/eval/reports/<run>.checkpoint.jsonl
+uv run ragas-eval evaluate --dataset testset.jsonl --mode live --resume src/eval/reports/<YYYYMMDDHHMM>/<run>.checkpoint.jsonl
 ```
 
 | Flag | Default | Keterangan |
@@ -303,8 +311,9 @@ uv run ragas-eval evaluate --dataset testset.jsonl --mode live --resume src/eval
 | `--mode` | `fixture` | `fixture` (butuh `--fixture`) atau `live` |
 | `--fixture` | — | Responses JSON `{id: {response, retrieved_contexts}}` |
 | `--run-name` | `YYYYMMDD_HHMMSS_<dataset>` | Nama dasar file laporan |
-| `--resume` | — | Path `.checkpoint.jsonl` untuk melanjutkan run yang terhenti tanpa mengulang sampel yang sudah selesai |
-| `--output-dir` | `src/eval/reports` | Direktori laporan |
+| `--resume` | — | Path `.checkpoint.jsonl` atau laporan `.json` untuk melanjutkan run yang terhenti / mengulang sampel `failures.pipeline` |
+| `--output-dir` | `src/eval/reports/<YYYYMMDDHHMM>` | Direktori laporan (otomatis membuat subfolder waktu lokal saat memakai root `src/eval/reports`) |
+| `--concurrency` | `4` | Jumlah sampel yang diproses dan dinilai secara paralel (`1` untuk sekuensial ketat) |
 | `--strategy` | dari `.env` | Override `RETRIEVAL_STRATEGY` untuk run ini |
 | `--top-k` | dari `.env` | Override `RETRIEVAL_TOP_K` |
 | `--min-interval`, `--jitter`, `--max-retries`, `--backoff` | `0.3`, `0.15`, `6`, `2.0` | Kontrol pacing/retry OpenRouter (tidak dibaca dari `.env`) |
@@ -312,10 +321,12 @@ uv run ragas-eval evaluate --dataset testset.jsonl --mode live --resume src/eval
 `--strategy` dan `--top-k` di-set sebelum konfigurasi aplikasi dibaca, jadi keduanya benar-benar
 mengubah retrieval untuk run tersebut.
 
-Evaluasi diproses **per sampel** dengan checkpoint append-only (`<run>.checkpoint.jsonl`) yang
+Evaluasi diproses **per sampel secara paralel terikat (`--concurrency`)** sambil menjaga urutan asli
+dataset pada laporan akhir, lengkap dengan checkpoint append-only (`<run>.checkpoint.jsonl`) yang
 di-`flush()` setelah tiap tahap berhasil, serta penulisan laporan `.json`/`.csv`/`.md` secara
-*atomic*. Jika OpenRouter mengembalikan HTTP `402` (saldo habis), proses langsung berhenti tanpa
-mengirim sisa sampel (*fail-fast*) dan menulis laporan parsial (`status: "insufficient_credits"`).
+*atomic*. Jika OpenRouter mengembalikan HTTP `402` atau `403` (saldo/limit key habis), proses
+langsung berhenti tanpa mengirim sisa sampel (*fail-fast*) dan menulis laporan parsial
+(`status: "insufficient_credits"`).
 Tekan `Ctrl+C` satu kali untuk berhenti rapi dan menulis laporan parsial (`status: "interrupted"`),
 atau tekan `Ctrl+C` kedua kalinya untuk keluar paksa (sampel selesai tetap aman di checkpoint).
 File `.checkpoint.jsonl` dihapus otomatis setelah seluruh sampel tuntas.
@@ -325,13 +336,13 @@ File `.checkpoint.jsonl` dihapus otomatis setelah seluruh sampel tuntas.
 Menggabungkan beberapa laporan evaluasi yang sudah ada menjadi satu perbandingan:
 
 ```bash
-uv run ragas-eval compare src/eval/reports/*_similarity.json src/eval/reports/*_rrf.json
+uv run ragas-eval compare src/eval/reports/*/*_similarity.json src/eval/reports/*/*_rrf.json
 ```
 
 | Flag | Default | Keterangan |
 |---|---|---|
 | `reports` | *(wajib)* | Satu atau lebih file laporan `.json` |
-| `--output-dir` | `src/eval/reports` | Direktori output perbandingan |
+| `--output-dir` | `src/eval/reports/<YYYYMMDDHHMM>` | Direktori output perbandingan |
 | `--name` | `comparison_<timestamp>` | Nama dasar file perbandingan |
 
 Laporan dikelompokkan per dataset, lalu per strategi. Jika satu strategi punya beberapa run,
@@ -351,7 +362,8 @@ uv run ragas-eval sweep --dataset testset.jsonl --strategies similarity rrf
 |---|---|---|
 | `--dataset` | *(wajib)* | Path testset JSONL |
 | `--strategies` | `similarity rrf reranker` | Strategi yang diuji |
-| `--output-dir` | `src/eval/reports` | Direktori laporan & perbandingan |
+| `--output-dir` | `src/eval/reports/<YYYYMMDDHHMM>` | Direktori laporan & perbandingan (satu subfolder per sweep) |
+| `--concurrency` | `4` | Jumlah sampel paralel per strategi (diteruskan ke setiap subprocess `evaluate`) |
 | `--name` | `comparison_<timestamp>` | Nama dasar file perbandingan |
 
 Setiap strategi berjalan di **proses terpisah** dengan environment `RETRIEVAL_STRATEGY` yang
@@ -362,12 +374,12 @@ di dalam satu proses akan diam-diam memakai strategi pertama.
 
 ## Artefak Output
 
-Setiap `evaluate` menulis tiga file ke `--output-dir`:
+Setiap `evaluate` menulis tiga file ke `--output-dir` (secara default ke subfolder waktu lokal `src/eval/reports/<YYYYMMDDHHMM>/`):
 
 ```text
-src/eval/reports/20260716_103042_testset.json
-src/eval/reports/20260716_103042_testset.csv
-src/eval/reports/20260716_103042_testset.md
+src/eval/reports/202607161730/20260716_103042_testset.json
+src/eval/reports/202607161730/20260716_103042_testset.csv
+src/eval/reports/202607161730/20260716_103042_testset.md
 ```
 
 - **`.json`** — laporan lengkap dan machine-readable (schema di bawah)
@@ -460,7 +472,7 @@ Kalau laporan untuk tiap strategi sudah ada (misalnya dijalankan manual dengan
 ```bash
 uv run ragas-eval evaluate --dataset testset.jsonl --mode live --strategy similarity
 uv run ragas-eval evaluate --dataset testset.jsonl --mode live --strategy rrf
-uv run ragas-eval compare src/eval/reports/*.json
+uv run ragas-eval compare src/eval/reports/*/*.json
 ```
 
 Agar perbandingan adil, gunakan testset, `top_k`, dan model judge yang sama untuk semua

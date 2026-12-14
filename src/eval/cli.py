@@ -28,11 +28,16 @@ from src.eval.compare import (
 from src.eval.dataset import DatasetError, dataset_stats, load_dataset
 from src.eval.evaluate import run_evaluation
 from src.eval.generate import build_dataset, default_responses_path
-from src.eval.models import EvaluationConfig, OpenRouterSettings
+from src.eval.models import (
+    DEFAULT_CONCURRENCY,
+    DEFAULT_OUTPUT_DIR,
+    EvaluationConfig,
+    OpenRouterSettings,
+    is_default_reports_dir,
+    resolve_output_dir,
+)
 
 logger = logging.getLogger(__name__)
-
-DEFAULT_OUTPUT_DIR = Path("src/eval/reports")
 
 
 def main(argv: Sequence[str] | None = None) -> None:
@@ -85,6 +90,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 def _add_shared_run_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--dataset", type=Path, required=True, help="Dataset JSONL path")
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
+    parser.add_argument(
+        "--concurrency",
+        type=int,
+        default=DEFAULT_CONCURRENCY,
+        help=f"Number of samples to evaluate concurrently (default: {DEFAULT_CONCURRENCY})",
+    )
 
 
 def _add_evaluate_args(parser: argparse.ArgumentParser) -> None:
@@ -164,10 +175,13 @@ def _add_openrouter_args(parser: argparse.ArgumentParser) -> None:
 def _run_evaluate(args: argparse.Namespace) -> None:
     if args.mode == "live" and args.fixture:
         raise SystemExit("--fixture only applies to --mode fixture")
+    if args.concurrency < 1:
+        raise SystemExit("--concurrency must be at least 1")
     _apply_env_overrides(args)
     output_dir = args.output_dir
-    if args.resume is not None and output_dir == DEFAULT_OUTPUT_DIR:
+    if args.resume is not None and is_default_reports_dir(output_dir):
         output_dir = args.resume.parent
+    output_dir = resolve_output_dir(output_dir)
     config = EvaluationConfig(
         dataset_path=args.dataset,
         mode=args.mode,
@@ -176,6 +190,7 @@ def _run_evaluate(args: argparse.Namespace) -> None:
         run_name=args.run_name,
         openrouter=_openrouter_settings(args),
         resume_from=args.resume,
+        concurrency=args.concurrency,
     )
     stop_event = threading.Event()
     with _install_interrupt_handler(stop_event):
@@ -218,7 +233,7 @@ def _run_validate(args: argparse.Namespace) -> None:
 
 def _run_compare(args: argparse.Namespace) -> None:
     comparison = build_comparison(load_reports(args.reports))
-    paths = write_comparison(comparison, args.output_dir, args.name)
+    paths = write_comparison(comparison, resolve_output_dir(args.output_dir), args.name)
     print(render_comparison_markdown(comparison))
     print("Comparison artifacts:")
     for kind, path in paths.items():
@@ -226,7 +241,10 @@ def _run_compare(args: argparse.Namespace) -> None:
 
 
 def _run_sweep(args: argparse.Namespace) -> None:
-    output_dir = args.output_dir if args.output_dir.is_absolute() else repo_root() / args.output_dir
+    if args.concurrency < 1:
+        raise SystemExit("--concurrency must be at least 1")
+    output_dir = resolve_output_dir(args.output_dir)
+    output_dir = output_dir if output_dir.is_absolute() else repo_root() / output_dir
     report_paths = sweep_strategies(
         dataset=args.dataset,
         strategies=args.strategies,
@@ -272,6 +290,7 @@ def _openrouter_settings(args: argparse.Namespace) -> OpenRouterSettings:
 def _passthrough_args(args: argparse.Namespace) -> list[str]:
     extra: list[str] = []
     for flag, attribute in (
+        ("--concurrency", "concurrency"),
         ("--min-interval", "min_interval"),
         ("--jitter", "jitter"),
         ("--max-retries", "max_retries"),

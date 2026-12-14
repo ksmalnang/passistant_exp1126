@@ -13,6 +13,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from src.eval.models import resolve_output_dir
+
 logger = logging.getLogger(__name__)
 
 SCHEMA_VERSION = 1
@@ -30,17 +32,30 @@ def load_reports(paths: Sequence[Path]) -> list[dict[str, Any]]:
     return reports
 
 
+def _normalize_dataset_path(raw_path: str) -> str:
+    if not raw_path:
+        return ""
+    root = repo_root()
+    candidate = Path(raw_path.replace("\\", "/"))
+    resolved = (candidate if candidate.is_absolute() else root / candidate).resolve()
+    try:
+        return resolved.relative_to(root).as_posix()
+    except ValueError:
+        return resolved.as_posix()
+
+
 def build_comparison(reports: list[dict[str, Any]]) -> dict[str, Any]:
     """Group reports by dataset and strategy, then rank strategies per metric."""
     datasets: dict[tuple[str, str], dict[str, Any]] = {}
     for report in reports:
         run = report["run"]
         dataset = run["dataset"]
+        norm_path = _normalize_dataset_path(str(dataset.get("path") or ""))
         entry = datasets.setdefault(
-            (dataset["name"], dataset["path"]),
+            (dataset["name"], norm_path),
             {
                 "dataset": dataset["name"],
-                "path": dataset["path"],
+                "path": norm_path,
                 "sample_count": dataset["sample_count"],
                 "strategies": {},
             },
@@ -131,6 +146,7 @@ def write_comparison(
 ) -> dict[str, Path]:
     """Write the comparison as JSON, tidy CSV, and Markdown."""
     stem = name or f"comparison_{datetime.now(UTC):%Y%m%d_%H%M%S}"
+    output_dir = resolve_output_dir(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     paths = {
         "json": output_dir / f"{stem}.json",
@@ -164,6 +180,7 @@ def sweep_strategies(
     """
     root = repo_root()
     dataset = dataset.resolve()
+    output_dir = resolve_output_dir(output_dir)
     output_dir = output_dir if output_dir.is_absolute() else root / output_dir
 
     report_paths: list[Path] = []

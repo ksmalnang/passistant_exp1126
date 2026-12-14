@@ -16,7 +16,14 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from src.eval.models import DatasetSample, EvaluationConfig, RunContext, SampleResult
+from src.eval.models import (
+    DEFAULT_OUTPUT_DIR,
+    DatasetSample,
+    EvaluationConfig,
+    RunContext,
+    SampleResult,
+    resolve_output_dir,
+)
 from src.eval.reporting import build_report, write_report
 
 
@@ -133,7 +140,9 @@ def merge_reports(
         index_points=(first.get("index") or {}).get("points"),
         index_manifest=(first.get("index") or {}).get("manifest"),
     )
-    config = EvaluationConfig(dataset_path=dataset, mode="live", output_dir=output_dir, run_name=run_name)
+    config = EvaluationConfig(
+        dataset_path=dataset, mode="live", output_dir=output_dir, run_name=run_name
+    )
     report = build_report(config, results, usage, context)
     report["batches"] = {
         "count": len(reports),
@@ -147,12 +156,13 @@ def merge_reports(
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dataset", type=Path, required=True)
-    parser.add_argument("--output-dir", type=Path, default=Path("src/eval/reports"))
+    parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
     parser.add_argument("--run-name", required=True)
     parser.add_argument("--batch-size", type=int, default=10)
     parser.add_argument("--timeout", type=int, default=600)
     parser.add_argument("--skip-batches", type=int, default=0)
     args = parser.parse_args()
+    output_dir = resolve_output_dir(args.output_dir)
 
     rows = read_rows(args.dataset)
     batch_dir = Path(".tmp_probe/batches")
@@ -171,21 +181,21 @@ def main() -> None:
         ok = run_batch(
             dataset=args.dataset,
             batch_path=batch_path,
-            report_dir=args.output_dir,
+            report_dir=output_dir,
             run_name=batch_name,
             timeout=args.timeout,
             log_path=log_dir / f"{batch_name}.log",
         )
-        report_path = args.output_dir / f"{batch_name}.json"
+        report_path = output_dir / f"{batch_name}.json"
         if ok and report_path.is_file():
             reports.append(json.loads(report_path.read_text(encoding="utf-8")))
         else:
             print(f"{batch_name}: failed; continuing to next batch", flush=True)
     if not reports:
         raise SystemExit("no batch completed")
-    report = merge_reports(reports, rows, args.dataset, args.output_dir, args.run_name)
+    report = merge_reports(reports, rows, args.dataset, output_dir, args.run_name)
     print(json.dumps(report["aggregate"], ensure_ascii=False, indent=2))
-    print(f"merged report: {args.output_dir / (args.run_name + '.json')}")
+    print(f"merged report: {output_dir / (args.run_name + '.json')}")
 
 
 if __name__ == "__main__":

@@ -225,3 +225,25 @@ async def test_usage_tracking_chat_model_reports_credits_exhausted() -> None:
         await tracked.ainvoke([])
     assert len(seen) == 1
     assert "insufficient credits" in seen[0].lower()
+
+
+def test_usage_is_thread_safe_under_concurrent_updates() -> None:
+    usage = Usage()
+    workers = 8
+    per_worker = 50
+
+    def bump() -> None:
+        for _ in range(per_worker):
+            usage.record_chat_response(_chat_response(2, 1, 0.001))
+
+    threads = [threading.Thread(target=bump) for _ in range(workers)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    payload = usage.as_dict()
+    assert payload["chat_requests"] == workers * per_worker
+    assert payload["prompt_tokens"] == workers * per_worker * 2
+    assert payload["total_tokens"] == workers * per_worker * 3
+    assert payload["cost_usd"] == round(workers * per_worker * 0.001, 6)

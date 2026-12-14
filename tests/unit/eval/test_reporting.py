@@ -3,10 +3,20 @@
 from __future__ import annotations
 
 import csv
+import re
 from datetime import UTC, datetime
 from pathlib import Path
 
-from src.eval.models import DatasetSample, EvaluationConfig, RunContext, SampleResult
+import pytest
+
+from src.eval.models import (
+    DEFAULT_OUTPUT_DIR,
+    DatasetSample,
+    EvaluationConfig,
+    RunContext,
+    SampleResult,
+    resolve_output_dir,
+)
 from src.eval.reporting import build_report, render_markdown, write_report
 
 
@@ -136,3 +146,35 @@ def test_aggregate_excludes_pipeline_failure_from_metric_columns(tmp_path: Path)
     rows = list(csv.DictReader(write_report(report, config)["csv"].open(encoding="utf-8")))
     assert "pipeline" not in rows[0]
     assert "pipeline" in rows[1]["failed_metrics"]
+
+
+def test_resolve_output_dir_groups_default_reports_root_by_yyyymmddhhmm(tmp_path: Path) -> None:
+    fixed = datetime(2026, 12, 14, 4, 15, 30)
+    repo_root = Path(__file__).resolve().parents[3]
+
+    assert resolve_output_dir(DEFAULT_OUTPUT_DIR, now=fixed) == Path(
+        "src/eval/reports/202612140415"
+    )
+    assert (
+        resolve_output_dir(repo_root / DEFAULT_OUTPUT_DIR, now=fixed)
+        == repo_root / DEFAULT_OUTPUT_DIR / "202612140415"
+    )
+    assert resolve_output_dir(tmp_path / "custom", now=fixed) == tmp_path / "custom"
+    nested = DEFAULT_OUTPUT_DIR / "202612140415"
+    assert resolve_output_dir(nested, now=fixed) == nested
+
+
+def test_write_report_places_default_runs_inside_timestamp_folder(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    report = _report([_result("q_001", question_type="simple", faithfulness=1.0)])
+    config = EvaluationConfig(dataset_path=Path("tests/fixtures/example.jsonl"), run_name="run_ts")
+
+    with monkeypatch.context() as mp:
+        mp.chdir(tmp_path.resolve())
+        paths = write_report(report, config)
+
+        assert paths["json"].parent.parent == DEFAULT_OUTPUT_DIR
+        assert re.fullmatch(r"\d{12}", paths["json"].parent.name)
+        assert paths["json"].is_file() and paths["csv"].is_file() and paths["markdown"].is_file()

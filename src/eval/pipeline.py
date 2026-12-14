@@ -21,6 +21,7 @@ from src.eval.progress import Progress
 logger = logging.getLogger(__name__)
 
 _CITATION_RE = re.compile(r"\[\d+\]")
+_EMPHASIS_RE = re.compile(r"\*\*(.+?)\*\*|__(.+?)__")
 _SOURCES_SECTION_RE = re.compile(
     r"\n\s*(?:Sources|Sumber|References|Daftar Pustaka|Referensi)\s*:.*$",
     re.IGNORECASE | re.DOTALL,
@@ -28,8 +29,10 @@ _SOURCES_SECTION_RE = re.compile(
 
 
 def strip_citations(text: str) -> str:
-    """Remove inline citation markers and any trailing sources block before scoring."""
-    return _CITATION_RE.sub("", _SOURCES_SECTION_RE.sub("", text)).strip()
+    """Remove inline citation markers, emphasis wrappers, and trailing sources before scoring."""
+    without_sources = _SOURCES_SECTION_RE.sub("", text)
+    without_emphasis = _EMPHASIS_RE.sub(lambda m: m.group(1) or m.group(2) or "", without_sources)
+    return _CITATION_RE.sub("", without_emphasis).strip()
 
 
 def load_fixtures(path: Path) -> dict[str, dict[str, Any]]:

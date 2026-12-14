@@ -8,7 +8,7 @@ import random
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from langchain_core.outputs import Generation, LLMResult
@@ -80,30 +80,41 @@ class Usage:
     completion_tokens: int = 0
     total_tokens: int = 0
     cost_usd: float = 0.0
+    _lock: threading.Lock = field(
+        default_factory=threading.Lock, init=False, repr=False, compare=False
+    )
 
     @property
     def request_count(self) -> int:
-        return self.chat_requests + self.embedding_requests
+        with self._lock:
+            return self.chat_requests + self.embedding_requests
 
     def record_chat_response(self, response: Any) -> None:
-        self.chat_requests += 1
-        self._record_tokens(getattr(response, "usage", None))
-        self.cost_usd += _reported_cost(response)
+        usage = getattr(response, "usage", None)
+        cost = _reported_cost(response)
+        with self._lock:
+            self.chat_requests += 1
+            self._record_tokens(usage)
+            self.cost_usd += cost
 
     def record_embedding_response(self, response: Any) -> None:
-        self.embedding_requests += 1
-        self._record_tokens(getattr(response, "usage", None))
-        self.cost_usd += _reported_cost(response)
+        usage = getattr(response, "usage", None)
+        cost = _reported_cost(response)
+        with self._lock:
+            self.embedding_requests += 1
+            self._record_tokens(usage)
+            self.cost_usd += cost
 
     def record_message(self, usage_metadata: dict[str, Any]) -> None:
         """Account for a token usage block reported by a LangChain chat model."""
-        self.chat_requests += 1
         prompt = int(usage_metadata.get("input_tokens") or 0)
         completion = int(usage_metadata.get("output_tokens") or 0)
         total = int(usage_metadata.get("total_tokens") or 0)
-        self.prompt_tokens += prompt
-        self.completion_tokens += completion
-        self.total_tokens += total or prompt + completion
+        with self._lock:
+            self.chat_requests += 1
+            self.prompt_tokens += prompt
+            self.completion_tokens += completion
+            self.total_tokens += total or prompt + completion
 
     def _record_tokens(self, usage: Any) -> None:
         self.prompt_tokens += int(getattr(usage, "prompt_tokens", 0) or 0)
@@ -111,10 +122,16 @@ class Usage:
         self.total_tokens += int(getattr(usage, "total_tokens", 0) or 0)
 
     def as_dict(self) -> dict[str, Any]:
-        payload = asdict(self)
-        payload["request_count"] = self.request_count
-        payload["cost_usd"] = round(self.cost_usd, 6)
-        return payload
+        with self._lock:
+            return {
+                "chat_requests": self.chat_requests,
+                "embedding_requests": self.embedding_requests,
+                "prompt_tokens": self.prompt_tokens,
+                "completion_tokens": self.completion_tokens,
+                "total_tokens": self.total_tokens,
+                "request_count": self.chat_requests + self.embedding_requests,
+                "cost_usd": round(self.cost_usd, 6),
+            }
 
     @classmethod
     def from_dict(cls, payload: dict[str, Any] | None) -> Usage:

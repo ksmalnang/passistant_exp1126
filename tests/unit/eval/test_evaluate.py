@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import re
 import signal
 import threading
 from pathlib import Path
@@ -13,10 +15,16 @@ import pytest
 
 import src.eval  # noqa: F401
 from src.eval.checkpoint import load_checkpoint
-from src.eval.cli import _install_interrupt_handler, parse_args
+from src.eval.cli import _install_interrupt_handler, _passthrough_args, parse_args
 from src.eval.dataset import write_dataset
-from src.eval.evaluate import run_evaluation
-from src.eval.models import DatasetSample, EvaluationConfig, OpenRouterSettings, SampleResult
+from src.eval.evaluate import build_metrics, run_evaluation
+from src.eval.models import (
+    DEFAULT_OUTPUT_DIR,
+    DatasetSample,
+    EvaluationConfig,
+    OpenRouterSettings,
+    SampleResult,
+)
 
 
 class _FakeOutcome:
@@ -609,3 +617,288 @@ def test_cli_parses_resume_flag_and_two_stage_interrupt_handler(
         assert exited == []
         handler(signal.SIGINT, None)
         assert exited == [130]
+
+
+async def test_run_evaluation_runs_samples_concurrently_and_preserves_order(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dataset_path, fixture_path = _write_fixture_inputs(tmp_path, count=4)
+    delays = {
+        "Pertanyaan 1?": 0.06,
+        "Pertanyaan 2?": 0.01,
+        "Pertanyaan 3?": 0.04,
+        "Pertanyaan 4?": 0.01,
+    }
+    active = 0
+    max_active = 0
+    metric_list_ids: set[int] = set()
+
+    async def slow_aevaluate(*, dataset: Any, metrics: list[Any], **_: Any) -> _FakeOutcome:
+        nonlocal active, max_active
+        question = dataset.samples[0].user_input
+        metric_list_ids.add(id(metrics))
+        active += 1
+        max_active = max(max_active, active)
+        try:
+            await asyncio.sleep(delays[question])
+        finally:
+            active -= 1
+        score = float(question.split()[1].rstrip("?")) / 10.0
+        return _FakeOutcome(dataset=dataset, scores=[{"faithfulness": score}])
+
+    monkeypatch.setattr("ragas.aevaluate", slow_aevaluate)
+
+    report = await run_evaluation(
+        EvaluationConfig(
+            dataset_path=dataset_path,
+            mode="fixture",
+            fixture_path=fixture_path,
+            output_dir=tmp_path / "reports",
+            run_name="concurrent_run",
+            concurrency=2,
+            openrouter=OpenRouterSettings(api_key="test-key"),
+        )
+    )
+
+    assert max_active == 2
+    assert len(metric_list_ids) == 4
+    assert [sample["id"] for sample in report["samples"]] == ["q_001", "q_002", "q_003", "q_004"]
+    assert [sample["scores"]["faithfulness"] for sample in report["samples"]] == [
+        0.1,
+        0.2,
+        0.3,
+        0.4,
+    ]
+    assert report["run"]["status"] == "completed"
+
+
+async def test_run_evaluation_rejects_non_positive_concurrency(tmp_path: Path) -> None:
+    dataset_path, fixture_path = _write_fixture_inputs(tmp_path, count=1)
+
+    with pytest.raises(ValueError, match="concurrency"):
+        await run_evaluation(
+            EvaluationConfig(
+                dataset_path=dataset_path,
+                mode="fixture",
+                fixture_path=fixture_path,
+                output_dir=tmp_path / "reports",
+                concurrency=0,
+                openrouter=OpenRouterSettings(api_key="test-key"),
+            )
+        )
+
+
+def test_cli_parses_and_forwards_concurrency_for_evaluate_and_sweep() -> None:
+    eval_args = parse_args(["evaluate", "--dataset", "d.jsonl", "--concurrency", "6"])
+    assert eval_args.concurrency == 6
+
+    sweep_args = parse_args(["sweep", "--dataset", "d.jsonl", "--concurrency", "3"])
+    assert sweep_args.concurrency == 3
+    assert _passthrough_args(sweep_args) == ["--concurrency", "3"]
+
+
+def test_build_metrics_configures_retries_and_high_coverage_decomposition() -> None:
+    by_name = {metric.name: metric for metric in build_metrics()}
+
+    assert by_name["faithfulness"].max_retries == 3
+    assert by_name["context_recall"].max_retries == 3
+    assert by_name["factual_correctness"].mode == "f1"
+    assert by_name["factual_correctness"].atomicity == "low"
+    assert by_name["factual_correctness"].coverage == "high"
+
+
+async def test_run_evaluation_skips_context_recall_for_unanswerable_samples(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    samples = [
+        DatasetSample(
+            id="q_001",
+            user_input="Syarat lulus?",
+            reference="Minimal 144 SKS.",
+            reference_contexts=("Minimal 144 SKS.",),
+            metadata={"answerable": True},
+        ),
+        DatasetSample(
+            id="q_002",
+            user_input="Biaya parkir pesawat?",
+            reference="Informasi tidak tercantum dalam dokumen yang tersedia.",
+            reference_contexts=(),
+            metadata={"answerable": False},
+        ),
+    ]
+    dataset_path = tmp_path / "testset.jsonl"
+    write_dataset(dataset_path, samples)
+    fixture_path = tmp_path / "testset.responses.json"
+    fixture_path.write_text(
+        json.dumps(
+            {
+                "q_001": {
+                    "response": "Minimal 144 SKS.",
+                    "retrieved_contexts": ["Minimal 144 SKS."],
+                },
+                "q_002": {"response": "Tidak tercantum di dokumen.", "retrieved_contexts": ["ctx"]},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    seen_metrics: dict[str, list[str]] = {}
+
+    async def fake_aevaluate(*, dataset: Any, metrics: Any, **_: Any) -> _FakeOutcome:
+        question = dataset.samples[0].user_input
+        names = [
+            f"{m.name}(mode={m.mode})" if getattr(m, "mode", None) else m.name for m in metrics
+        ]
+        seen_metrics[question] = names
+        return _FakeOutcome(dataset=dataset, scores=[dict.fromkeys(names, 1.0)])
+
+    monkeypatch.setattr("ragas.aevaluate", fake_aevaluate)
+
+    report = await run_evaluation(
+        EvaluationConfig(
+            dataset_path=dataset_path,
+            mode="fixture",
+            fixture_path=fixture_path,
+            output_dir=tmp_path / "reports",
+            run_name="unanswerable_skip_cr",
+            openrouter=OpenRouterSettings(api_key="test-key"),
+        )
+    )
+
+    assert "context_recall" in seen_metrics["Syarat lulus?"]
+    assert "context_recall" not in seen_metrics["Biaya parkir pesawat?"]
+    assert report["aggregate"]["metrics"]["context_recall"] == {"mean": 1.0, "scored": 1}
+    assert report["aggregate"]["metrics"]["factual_correctness(mode=f1)"] == {
+        "mean": 1.0,
+        "scored": 2,
+    }
+    assert report["samples"][1]["failures"] == {}
+
+
+async def test_run_evaluation_marks_empty_response_unscored_without_calling_ragas(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    samples = [DatasetSample(id="q_001", user_input="Pertanyaan?", reference="Jawaban.")]
+    dataset_path = tmp_path / "testset.jsonl"
+    write_dataset(dataset_path, samples)
+    fixture_path = tmp_path / "testset.responses.json"
+    fixture_path.write_text(
+        json.dumps({"q_001": {"response": "   [1]  ", "retrieved_contexts": ["ctx"]}}),
+        encoding="utf-8",
+    )
+
+    async def fail_if_called(**_: Any) -> Any:
+        raise AssertionError("aevaluate should not run on an empty response")
+
+    monkeypatch.setattr("ragas.aevaluate", fail_if_called)
+
+    report = await run_evaluation(
+        EvaluationConfig(
+            dataset_path=dataset_path,
+            mode="fixture",
+            fixture_path=fixture_path,
+            output_dir=tmp_path / "reports",
+            run_name="empty_response",
+            openrouter=OpenRouterSettings(api_key="test-key"),
+        )
+    )
+
+    assert report["samples"][0]["scores"] == {}
+    assert report["samples"][0]["failures"] == {
+        "faithfulness": "Empty response",
+        "context_recall": "Empty response",
+        "factual_correctness(mode=f1)": "Empty response",
+    }
+    assert report["aggregate"]["metrics"]["factual_correctness(mode=f1)"] == {
+        "mean": None,
+        "scored": 0,
+    }
+
+
+async def test_run_evaluation_uses_timestamp_subfolder_for_default_output_dir(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    work_dir = tmp_path.resolve()
+    dataset_path, fixture_path = _write_fixture_inputs(work_dir, count=1)
+
+    async def fake_aevaluate(*, dataset: Any, **_: Any) -> _FakeOutcome:
+        return _FakeOutcome(
+            dataset=dataset,
+            scores=[
+                {"faithfulness": 1.0, "context_recall": 1.0, "factual_correctness(mode=f1)": 1.0}
+            ],
+        )
+
+    monkeypatch.setattr("ragas.aevaluate", fake_aevaluate)
+
+    with monkeypatch.context() as mp:
+        mp.chdir(work_dir)
+        report = await run_evaluation(
+            EvaluationConfig(
+                dataset_path=dataset_path,
+                mode="fixture",
+                fixture_path=fixture_path,
+                run_name="default_dir_run",
+                openrouter=OpenRouterSettings(api_key="test-key"),
+            )
+        )
+
+        json_path = Path(report["artifacts"]["json"])
+        assert json_path.parent.parent == DEFAULT_OUTPUT_DIR
+        assert re.fullmatch(r"\d{12}", json_path.parent.name)
+        assert json_path.is_file()
+
+
+async def test_run_evaluation_resume_stays_in_existing_timestamp_subfolder(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    work_dir = tmp_path.resolve()
+    dataset_path, fixture_path = _write_fixture_inputs(work_dir, count=2)
+    run_folder = DEFAULT_OUTPUT_DIR / "202612140155"
+
+    async def fake_aevaluate(*, dataset: Any, **_: Any) -> _FakeOutcome:
+        return _FakeOutcome(dataset=dataset, scores=[{"faithfulness": 0.5}])
+
+    monkeypatch.setattr("ragas.aevaluate", fake_aevaluate)
+
+    with monkeypatch.context() as mp:
+        mp.chdir(work_dir)
+        run_folder.mkdir(parents=True, exist_ok=True)
+        checkpoint_path = run_folder / "resumed_run.checkpoint.jsonl"
+        checkpoint_path.write_text(
+            json.dumps(
+                {
+                    "id": "q_001",
+                    "user_input": "Pertanyaan 1?",
+                    "response": "Kandidat 1 [1].",
+                    "retrieved_contexts": ["ctx 1"],
+                    "retrieved_chunks": [],
+                    "scores": {"faithfulness": 1.0},
+                    "failures": {},
+                    "scored": True,
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        report = await run_evaluation(
+            EvaluationConfig(
+                dataset_path=dataset_path,
+                mode="fixture",
+                fixture_path=fixture_path,
+                resume_from=checkpoint_path,
+                openrouter=OpenRouterSettings(api_key="test-key"),
+            )
+        )
+
+        json_path = Path(report["artifacts"]["json"])
+        assert json_path.parent == run_folder
+        assert json_path.name == "resumed_run.json"
+        assert json_path.is_file()
+        assert not checkpoint_path.exists()
