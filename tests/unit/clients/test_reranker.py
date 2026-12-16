@@ -210,3 +210,42 @@ def test_unit_reranker_retries_429_before_falling_back(monkeypatch: pytest.Monke
     assert reranker.rerank(query="test", documents=["Doc A"]) == [0.7]
     assert calls == 2
 
+
+def test_unit_get_reranker_local_uses_fastembed_cache_dir(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Local FastEmbed reranker receives FASTEMBED_CACHE_DIR when configured."""
+    import sys
+    import types
+    from pathlib import Path
+
+    captured: list[dict[str, Any]] = []
+
+    class _FakeTextCrossEncoder:
+        def __init__(self, **kwargs: Any) -> None:
+            captured.append(kwargs)
+
+    fake_cross_encoder = types.ModuleType("fastembed.rerank.cross_encoder")
+    fake_cross_encoder.TextCrossEncoder = _FakeTextCrossEncoder  # type: ignore[attr-defined]
+    fake_rerank = types.ModuleType("fastembed.rerank")
+    fake_rerank.cross_encoder = fake_cross_encoder  # type: ignore[attr-defined]
+    fake_fastembed = types.ModuleType("fastembed")
+    fake_fastembed.rerank = fake_rerank  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "fastembed", fake_fastembed)
+    monkeypatch.setitem(sys.modules, "fastembed.rerank", fake_rerank)
+    monkeypatch.setitem(sys.modules, "fastembed.rerank.cross_encoder", fake_cross_encoder)
+
+    monkeypatch.setattr(
+        "src.clients.reranker.get_settings",
+        lambda: SimpleNamespace(
+            RERANKER_PROVIDER="local",
+            RERANKER_MODEL="BAAI/bge-reranker-base",
+            RERANKER_FALLBACK_PROVIDER="none",
+            FASTEMBED_CACHE_DIR=Path("fastembed_cache"),
+        ),
+    )
+    monkeypatch.setattr("src.clients.reranker._reranker", None)
+
+    get_reranker()
+    assert captured == [{"model_name": "BAAI/bge-reranker-base", "cache_dir": "fastembed_cache"}]
+

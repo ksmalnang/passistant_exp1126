@@ -291,3 +291,41 @@ def test_unit_bm25_embedder_is_shared_across_vector_store_instances(
 
     assert first._get_bm25_text_embedder() is second._get_bm25_text_embedder()
     assert len(created) == 1
+
+
+def test_unit_bm25_embedder_uses_fastembed_cache_dir_setting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """FASTEMBED_CACHE_DIR from settings is forwarded to SparseTextEmbedding."""
+    import sys
+    import types
+    from pathlib import Path
+
+    captured: list[dict[str, Any]] = []
+
+    class _FakeSparseTextEmbedding:
+        def __init__(self, **kwargs: Any) -> None:
+            captured.append(kwargs)
+
+    fake_sparse = types.ModuleType("fastembed.sparse")
+    fake_sparse.SparseTextEmbedding = _FakeSparseTextEmbedding  # type: ignore[attr-defined]
+    fake_fastembed = types.ModuleType("fastembed")
+    fake_fastembed.sparse = fake_sparse  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "fastembed", fake_fastembed)
+    monkeypatch.setitem(sys.modules, "fastembed.sparse", fake_sparse)
+
+    from src.config.settings import Settings
+    from src.utils.vector_store import bm25
+
+    monkeypatch.setattr(bm25, "_BM25_EMBEDDERS", {}, raising=False)
+    monkeypatch.setattr(
+        bm25,
+        "get_settings",
+        lambda: Settings(FASTEMBED_CACHE_DIR=Path("fastembed_cache")),
+    )
+
+    store = VectorStoreTools(client=_FakeQdrant(), cache=_FakeCache())
+    store._get_bm25_text_embedder()
+
+    assert captured[0]["cache_dir"] == "fastembed_cache"
+    assert Settings(FASTEMBED_CACHE_DIR="   ").FASTEMBED_CACHE_DIR is None

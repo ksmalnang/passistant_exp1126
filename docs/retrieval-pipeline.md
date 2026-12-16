@@ -239,6 +239,7 @@ A custom 5-component model evaluates the final retrieved context to assign a con
 | `CHUNK_ENCODING` | cl100k_base | Tiktoken encoding for chunk measurement |
 | `OCR_CACHE_ENABLED` | true | Persist raw per-page OCR output for reindexing |
 | `OCR_CACHE_DIR` | `DATA_DIR/processed/ocr_cache` | OCR cache location |
+| `FASTEMBED_CACHE_DIR` | unset | Optional FastEmbed cache directory (e.g. `fastembed_cache`) for BM25 and local reranker models |
 | `REINDEX_JOB_TTL_SECONDS` | 86400 | TTL for async bulk reindex job records |
 | `ADMIN_API_KEY` | unset | `X-Admin-Key` value required by reindex endpoints |
 

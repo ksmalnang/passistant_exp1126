@@ -5,9 +5,9 @@ Loads environment variables from .env file with validation.
 
 from functools import lru_cache
 from pathlib import Path
-from typing import Literal, Optional, Self
+from typing import Any, Literal, Optional, Self
 
-from pydantic import Field, model_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -262,6 +262,13 @@ class Settings(BaseSettings):
         default=None,
         description="Jina AI API key for fallback reranking",
     )
+    FASTEMBED_CACHE_DIR: Optional[Path] = Field(
+        default=None,
+        description=(
+            "Optional directory for FastEmbed model cache (e.g. fastembed_cache); "
+            "defaults to FASTEMBED_CACHE_PATH or system temp"
+        ),
+    )
 
     # --- Chunking Configuration ---
     CHUNK_SIZE_TOKENS: int = Field(
@@ -378,6 +385,13 @@ class Settings(BaseSettings):
     TELEGRAM_WEBHOOK_URL: Optional[str] = Field(default=None)
     TELEGRAM_WEBHOOK_SECRET_TOKEN: Optional[str] = Field(default=None)
     TELEGRAM_ENABLED: bool = Field(default=False)
+
+    @field_validator("FASTEMBED_CACHE_DIR", mode="before")
+    @classmethod
+    def _normalize_optional_fastembed_cache_dir(cls, value: Any) -> Any:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
 
     @model_validator(mode="after")
     def validate_chunk_overlap(self) -> Self:

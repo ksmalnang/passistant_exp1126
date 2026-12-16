@@ -196,9 +196,11 @@ def get_reranker() -> Any:
 
     provider = getattr(settings, "RERANKER_PROVIDER", "openrouter") or "openrouter"
     fallback_provider = getattr(settings, "RERANKER_FALLBACK_PROVIDER", "jina") or "jina"
+    fastembed_cache_setting = getattr(settings, "FASTEMBED_CACHE_DIR", None)
+    fastembed_cache_dir = str(fastembed_cache_setting) if fastembed_cache_setting else None
 
     if provider == "local":
-        _reranker = _build_local_reranker(model)
+        _reranker = _build_local_reranker(model, cache_dir=fastembed_cache_dir)
         return _reranker
 
     # Determine fallback reranker (e.g. Jina)
@@ -237,7 +239,7 @@ def get_reranker() -> Any:
             )
     elif fallback_provider == "local":
         try:
-            fallback_reranker = _build_local_reranker(model)
+            fallback_reranker = _build_local_reranker(model, cache_dir=fastembed_cache_dir)
         except Exception as exc:
             logger.debug("FastEmbed local reranker not available for fallback: %s", exc)
 
@@ -282,7 +284,7 @@ def get_reranker() -> Any:
             return _reranker
         else:
             try:
-                _reranker = _build_local_reranker(model)
+                _reranker = _build_local_reranker(model, cache_dir=fastembed_cache_dir)
                 return _reranker
             except Exception as exc:
                 raise ValueError(
@@ -306,11 +308,11 @@ def get_reranker() -> Any:
         )
         return _reranker
 
-    _reranker = _build_local_reranker(model)
+    _reranker = _build_local_reranker(model, cache_dir=fastembed_cache_dir)
     return _reranker
 
 
-def _build_local_reranker(model_name: str) -> Any:
+def _build_local_reranker(model_name: str, cache_dir: str | None = None) -> Any:
     """Build a local FastEmbed cross-encoder when no remote endpoint is configured."""
     try:
         from fastembed.rerank.cross_encoder import TextCrossEncoder
@@ -318,4 +320,4 @@ def _build_local_reranker(model_name: str) -> Any:
         raise RuntimeError(
             "FastEmbed reranker support is not installed. Install qdrant-client[fastembed]."
         ) from exc
-    return TextCrossEncoder(model_name=model_name)
+    return TextCrossEncoder(model_name=model_name, cache_dir=cache_dir)

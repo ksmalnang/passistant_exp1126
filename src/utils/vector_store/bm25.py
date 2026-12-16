@@ -6,10 +6,12 @@ from typing import Any
 
 from qdrant_client.http.models import SparseVector
 
+from src.config import get_settings
+
 BM25_MODEL_NAME = "Qdrant/bm25"
 BM25_DISABLE_STEMMER = False
 
-_BM25_EMBEDDERS: dict[tuple[str, bool], Any] = {}
+_BM25_EMBEDDERS: dict[tuple[str, bool, str | None], Any] = {}
 _BM25_LOCK = threading.Lock()
 
 
@@ -32,7 +34,9 @@ class BM25VectorOperations:
         if embedder is not None:
             return embedder
 
-        key = (self._BM25_MODEL_NAME, self._BM25_DISABLE_STEMMER)
+        cache_dir_setting = getattr(get_settings(), "FASTEMBED_CACHE_DIR", None)
+        cache_dir = str(cache_dir_setting) if cache_dir_setting else None
+        key = (self._BM25_MODEL_NAME, self._BM25_DISABLE_STEMMER, cache_dir)
         embedder = _BM25_EMBEDDERS.get(key)
         if embedder is None:
             with _BM25_LOCK:
@@ -50,6 +54,7 @@ class BM25VectorOperations:
                     embedder = SparseTextEmbedding(
                         model_name=self._BM25_MODEL_NAME,
                         disable_stemmer=self._BM25_DISABLE_STEMMER,
+                        cache_dir=cache_dir,
                     )
                     _BM25_EMBEDDERS[key] = embedder
         self._bm25_text_embedder = embedder

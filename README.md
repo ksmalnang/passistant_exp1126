@@ -339,27 +339,34 @@ uv run basedpyright src/
 Common setup, run, quality, test, Docker infrastructure, indexing, GraphRAG, and RAGAS evaluation commands are grouped in [`justfile`](justfile) (works on Unix shells and Windows PowerShell):
 
 ```bash
-# List all available recipes grouped by category
+# List all available recipes grouped by category (or pick interactively via fzf)
 just
+just choose
 
-# Setup & run
+# Setup, diagnostics & run
 just setup              # Sync all extras and create .env from .env.example if missing
-just api                # Start FastAPI dev server (optional: just api 8080 0.0.0.0)
+just doctor             # Check toolchain, .env, .venv, and local service ports
+just dev                # Alias for `just api` (optional: just api 8080 0.0.0.0)
+just health             # Check live API /health endpoint
 just cli                # Launch interactive CLI chatbot
 just telegram           # Run Telegram bot in polling mode
 
-# Quality & tests
+# Quality & tests (short aliases: f=fix, c=check, t=test, v=verify)
+just fix                # Auto-fix lint issues + format with Ruff
 just check              # Ruff format check + Ruff lint + BasedPyright
 just test               # Primary offline suite (tests/unit + tests/api)
 just verify             # Run check + test
 just test-system        # Opt-in live system tests (PASSISTANT_SYSTEM_TESTS=1)
 
 # Infrastructure, indexing, GraphRAG & evaluation
-just qdrant-up          # Start local Qdrant container (also: redis-up, neo4j-up, infra-down)
+just infra-up           # Start or reuse Qdrant + Redis containers (also: neo4j-up, infra-status, infra-down)
 just reindex-all        # Reindex all OCR-cached documents
 just graph-build --reset
 just graph-check
+just eval-datasets      # List available evaluation JSONL datasets with sample counts
+just eval-pack-check    # Offline check for experiments/rag_evaluation
 just eval-validate tests/fixtures/eval/public_beta_v1_1.jsonl
+just eval-resume <dataset> <checkpoint_or_report>
 just clean              # Remove local tool caches and temporary .tmp_* test dirs
 ```
 
