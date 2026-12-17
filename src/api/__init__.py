@@ -26,7 +26,7 @@ from fastapi.openapi.utils import get_openapi
 from src.__version__ import __version__
 from src.api.helpers import cors_middleware_options
 from src.api.routes.router import router
-from src.api.routes.telegram import aclose_telegram_bot
+from src.api.routes.telegram import aclose_telegram_bot, initialize_telegram_webhook
 from src.api.services import chat_service
 from src.clients import aclose_all_clients
 from src.config import (
@@ -78,14 +78,23 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     logger.info("Starting %s", app.title, extra={"event": "startup"})
     startup_token = set_log_context(phase="startup")
     try:
-        VectorStoreTools().warm_up()
-    except Exception:
-        # Warm-up only moves model loading off the first query; serving continues.
-        logger.error(
-            "BM25 warm-up failed; hybrid retrieval will fail until it loads",
-            exc_info=True,
-            extra={"event": "warm_up_failed"},
-        )
+        try:
+            VectorStoreTools().warm_up()
+        except Exception:
+            # Warm-up only moves model loading off the first query; serving continues.
+            logger.error(
+                "BM25 warm-up failed; hybrid retrieval will fail until it loads",
+                exc_info=True,
+                extra={"event": "warm_up_failed"},
+            )
+        try:
+            await initialize_telegram_webhook()
+        except Exception:
+            logger.error(
+                "Telegram webhook startup initialization failed",
+                exc_info=True,
+                extra={"event": "telegram_webhook_init_failed"},
+            )
     finally:
         reset_log_context(startup_token)
 

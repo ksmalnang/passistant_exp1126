@@ -120,6 +120,14 @@ class Citation(BaseModel):
         default=False,
         description="Whether this citation was referenced inline in the response text",
     )
+    origin: Optional[str] = Field(
+        default=None,
+        description="Chunk retrieval origin when specialized (e.g. 'neighbor', 'graph')",
+    )
+    neighbor_of: Optional[str] = Field(
+        default=None,
+        description="Seed chunk_id when this citation is an expanded document neighbor",
+    )
 
 
 class AgentState(BaseModel):

@@ -63,6 +63,39 @@ def get_telegram_adapter() -> TelegramBotAdapter:
     )
 
 
+async def initialize_telegram_webhook() -> None:
+    """Initialize the cached Telegram bot and register the webhook if configured."""
+    settings = get_settings()
+    if not settings.TELEGRAM_ENABLED:
+        return
+
+    bot = get_telegram_bot()
+    await bot.initialize()
+
+    webhook_url = (settings.TELEGRAM_WEBHOOK_URL or "").strip()
+    if not webhook_url:
+        return
+
+    secret = settings.TELEGRAM_WEBHOOK_SECRET_TOKEN
+    if not secret:
+        logger.error(
+            "TELEGRAM_WEBHOOK_URL is set but TELEGRAM_WEBHOOK_SECRET_TOKEN is missing; "
+            "skipping webhook registration.",
+            extra={"event": "telegram_webhook_secret_missing"},
+        )
+        return
+
+    await bot.set_webhook(
+        url=webhook_url,
+        secret_token=secret,
+        allowed_updates=["message"],
+    )
+    logger.info(
+        "Telegram webhook registered",
+        extra={"event": "telegram_webhook_registered", "webhook_url": webhook_url},
+    )
+
+
 async def aclose_telegram_bot() -> None:
     """Shut down the cached Telegram bot client if one was created."""
     if get_telegram_bot.cache_info().currsize == 0:

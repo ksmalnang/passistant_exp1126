@@ -15,6 +15,7 @@ from starlette.websockets import WebSocketState
 from src.api.routes.websocket import _build_socket_error_event, _send_socket_event
 from src.api.services import chat_service
 from src.guardrails.rate_limit import InMemoryRateLimiter
+from src.utils.state import Citation
 from tests.doubles import StoppableChatAgent
 from tests.factories import make_agent_state
 
@@ -306,3 +307,49 @@ async def test_websocket_allows_configured_and_same_origin(app, socket_backend, 
         )
         await connection.run(app)
         assert [m["type"] for m in connection.attempts] == ["websocket.accept"]
+
+
+async def test_websocket_run_completed_exposes_citation_origin_and_neighbor_of(
+    app, chat_backend, valid_academic_message, caplog
+):
+    """WebSocket run.completed events serialize origin and neighbor_of on citations."""
+    chat_backend.final_state_factory = lambda thread_id: make_agent_state(
+        response="Syarat kelulusan adalah 144 SKS [1].",
+        session_id=thread_id,
+        citations=[
+            Citation(
+                id=1,
+                document_id="doc-0001",
+                filename="academic-policy.pdf",
+                chunk_id="doc-0001:chunk:5",
+                is_cited=True,
+            ),
+            Citation(
+                id=2,
+                document_id="doc-0001",
+                filename="academic-policy.pdf",
+                chunk_id="doc-0001:chunk:6",
+                is_cited=False,
+                origin="neighbor",
+                neighbor_of="doc-0001:chunk:5",
+            ),
+        ],
+    )
+    connection = _SocketTransport(
+        {"type": "websocket.receive", "text": valid_academic_message},
+        {"type": "websocket.disconnect", "code": 1000},
+    )
+
+    await connection.run(app)
+
+    completed = [e for e in connection.events() if e["event_type"] == "run.completed"]
+    assert len(completed) == 1
+    citations = completed[0]["data"]["citations"]
+    assert len(citations) == 2
+    assert citations[0]["is_cited"] is True
+    assert citations[0]["origin"] is None
+    assert citations[0]["neighbor_of"] is None
+    assert citations[1]["is_cited"] is False
+    assert citations[1]["origin"] == "neighbor"
+    assert citations[1]["neighbor_of"] == "doc-0001:chunk:5"
+    assert _errors(caplog) == []

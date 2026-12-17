@@ -9,6 +9,7 @@ from __future__ import annotations
 import httpx
 import pytest
 
+from src.utils.state import Citation
 from tests.doubles import ChatBackend, FakeLLM, LlmBackedChatAgent
 from tests.factories import make_agent_state, make_chat_payload, make_citation, make_upload
 
@@ -146,3 +147,45 @@ async def test_api_10_chat_masks_pii_and_system_prompt_leaks(
     assert leak_draft not in leak_response.text
     assert "internal-configuration-secret" not in leak_response.text
     assert "tidak bisa menjawab" in leak_body["response"]
+
+
+async def test_api_11_chat_exposes_citation_origin_and_neighbor_of(
+    api_client: httpx.AsyncClient,
+    chat_backend: ChatBackend,
+    valid_academic_message: str,
+) -> None:
+    """Neighbor metadata on citations is serialized in the /chat response."""
+    chat_backend.final_state_factory = lambda thread_id: make_agent_state(
+        response="Graduation requires 144 credits [1].",
+        session_id=thread_id,
+        citations=[
+            Citation(
+                id=1,
+                document_id="doc-0001",
+                filename="academic-policy.pdf",
+                chunk_id="doc-0001:chunk:5",
+                is_cited=True,
+            ),
+            Citation(
+                id=2,
+                document_id="doc-0001",
+                filename="academic-policy.pdf",
+                chunk_id="doc-0001:chunk:6",
+                is_cited=False,
+                origin="neighbor",
+                neighbor_of="doc-0001:chunk:5",
+            ),
+        ],
+    )
+
+    response = await api_client.post("/chat", json=make_chat_payload(valid_academic_message))
+
+    assert response.status_code == 200
+    citations = response.json()["citations"]
+    assert len(citations) == 2
+    assert citations[0]["is_cited"] is True
+    assert citations[0]["origin"] is None
+    assert citations[0]["neighbor_of"] is None
+    assert citations[1]["is_cited"] is False
+    assert citations[1]["origin"] == "neighbor"
+    assert citations[1]["neighbor_of"] == "doc-0001:chunk:5"

@@ -244,6 +244,12 @@ class CitationBuilder:
         citations: list[Citation] = []
         for chunk in self.with_citation_ids(retrieved_chunks, limit):
             source_locations = self._source_locations(chunk)
+            origin = str(chunk["origin"]) if chunk.get("origin") else None
+            neighbor_of = (
+                str(chunk["neighbor_of"])
+                if origin == "neighbor" and chunk.get("neighbor_of")
+                else None
+            )
             citation = Citation(
                 id=int(chunk["citation_id"]),
                 document_id=chunk.get("document_id"),
@@ -256,6 +262,8 @@ class CitationBuilder:
                 chunk_id=chunk.get("chunk_id"),
                 snippet=self._snippet(chunk),
                 is_cited=False,
+                origin=origin,
+                neighbor_of=neighbor_of,
             )
             citation.formatted = self._format_ieee(citation)
             citations.append(citation)

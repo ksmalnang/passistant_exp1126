@@ -70,9 +70,13 @@ def test_unit_response_includes_neighbors_beyond_top_k_with_matching_citations()
     assert "Outside top-k" not in prompt
     assert "Neighbor outside top-k" not in prompt
     assert [citation.chunk_id for citation in result["citations"]] == ["a:chunk:1", "a:chunk:2"]
-    neighbor_citation = result["citations"][1]
+    seed_citation, neighbor_citation = result["citations"]
+    assert seed_citation.origin is None
+    assert seed_citation.neighbor_of is None
     assert neighbor_citation.id == 2
     assert neighbor_citation.is_cited is True
+    assert neighbor_citation.origin == "neighbor"
+    assert neighbor_citation.neighbor_of == "a:chunk:1"
     assert neighbor_citation.source_locations == [{"page": 2}]
 
 
@@ -442,3 +446,56 @@ def test_unit_fallback_uses_the_first_citable_citation_id() -> None:
     assert "Valid rule." in result["draft_response"]
     assert "[1]" in result["draft_response"]
     assert result["citations"][0].filename == "Good.pdf"
+
+
+def test_unit_citation_builder_exposes_origin_and_neighbor_of() -> None:
+    """Neighbor citations expose origin/neighbor_of while keeping is_cited independent."""
+    mock_llm = MagicMock()
+    mock_llm.invoke.return_value = AIMessage(content="Syarat kelulusan adalah 148 SKS [1].")
+    service = ResponseGenerationService(llm_provider=lambda: mock_llm)
+    state = AgentState(
+        retrieved_chunks=[
+            {
+                "document_id": "doc-1",
+                "chunk_id": "doc-1:chunk:5",
+                "chunk_index": 5,
+                "filename": "Pedoman.pdf",
+                "text": "Syarat kelulusan adalah 148 SKS.",
+                "score": 0.92,
+            },
+            {
+                "document_id": "doc-1",
+                "chunk_id": "doc-1:chunk:6",
+                "chunk_index": 6,
+                "filename": "Pedoman.pdf",
+                "text": "Detail tambahan mengenai yudisium.",
+                "origin": "neighbor",
+                "neighbor_of": "doc-1:chunk:5",
+                "score": 0.92,
+            },
+            {
+                "document_id": "doc-2",
+                "chunk_id": "doc-2:chunk:0",
+                "filename": "Kurikulum.pdf",
+                "text": "Struktur mata kuliah.",
+                "origin": "graph",
+                "neighbor_of": "should-be-ignored",
+                "score": 0.75,
+            },
+        ]
+    )
+
+    result = service.generate(state)
+
+    seed, neighbor, graph_chunk = result["citations"]
+    assert seed.is_cited is True
+    assert seed.origin is None
+    assert seed.neighbor_of is None
+
+    assert neighbor.is_cited is False
+    assert neighbor.origin == "neighbor"
+    assert neighbor.neighbor_of == "doc-1:chunk:5"
+
+    assert graph_chunk.is_cited is False
+    assert graph_chunk.origin == "graph"
+    assert graph_chunk.neighbor_of is None

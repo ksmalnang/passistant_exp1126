@@ -43,11 +43,13 @@ _SCRATCH_ROOT = Path(".tmp_tests")
 
 @pytest.fixture(autouse=True)
 def offline_graph_sync(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> None:
-    """Local Neo4j credentials must not enable real writes in offline tests."""
+    """Local Neo4j and Telegram credentials must not trigger external I/O in offline tests."""
     if request.node.get_closest_marker("system") is None:
         from src.config import get_settings
 
-        monkeypatch.setattr(get_settings(), "GRAPH_SYNC_ENABLED", False)
+        settings = get_settings()
+        monkeypatch.setattr(settings, "GRAPH_SYNC_ENABLED", False)
+        monkeypatch.setattr(settings, "TELEGRAM_ENABLED", False)
 
 
 @pytest.fixture

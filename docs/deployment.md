@@ -133,21 +133,37 @@ driver with a size cap, so records survive a restart.
 
 ## Telegram Bot Deployment
 
-### Webhook Mode (Production)
+### Webhook Mode (Production / Local Tunnel)
+
+When `TELEGRAM_ENABLED=true`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_WEBHOOK_URL`, and
+`TELEGRAM_WEBHOOK_SECRET_TOKEN` are set, the FastAPI server initializes the bot
+client and registers the webhook with Telegram automatically at startup (using
+`secret_token` and `allowed_updates=["message"]`). `TELEGRAM_WEBHOOK_SECRET_TOKEN`
+must contain only `A-Z`, `a-z`, `0-9`, `_`, and `-` (1–256 characters), and
+`TELEGRAM_WEBHOOK_URL` must include the `/telegram/webhook` path.
 
 ```bash
 # Set environment variables
 TELEGRAM_ENABLED=true
 TELEGRAM_BOT_TOKEN=your_bot_token
 TELEGRAM_WEBHOOK_URL=https://your-domain.com/telegram/webhook
+TELEGRAM_WEBHOOK_SECRET_TOKEN=your_webhook_secret_here
+```
 
-# Register webhook
+To register or verify the webhook manually (for example when using `ngrok`):
+
+```bash
+# Register webhook manually (secret_token must match TELEGRAM_WEBHOOK_SECRET_TOKEN)
 curl -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/setWebhook" \
   -H "Content-Type: application/json" \
   -d "{
     \"url\": \"${TELEGRAM_WEBHOOK_URL}\",
+    \"secret_token\": \"${TELEGRAM_WEBHOOK_SECRET_TOKEN}\",
     \"allowed_updates\": [\"message\"]
   }"
+
+# Inspect active webhook URL and last delivery error
+curl "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/getWebhookInfo"
 ```
 
 ### Polling Mode (Development)
@@ -155,6 +171,9 @@ curl -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/setWebhook" \
 ```bash
 uv run python -m src.telegram_bot.polling
 ```
+
+Running polling calls `deleteWebhook` on Telegram, so restart the API (or call
+`setWebhook` again) when switching back to webhook mode.
 
 ## Neo4j synchronization
 

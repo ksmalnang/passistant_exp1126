@@ -111,8 +111,12 @@ A successful response is a `ChatResponse`:
 
 `citations` contains source details when documents support the answer. Citation
 items may include `id`, `document_id`, `filename`, `title`, `section`, `page`,
-`source_locations`, `score`, `chunk_id`, `snippet`, `formatted`, and `is_cited`.
+`source_locations`, `score`, `chunk_id`, `snippet`, `formatted`, `is_cited`,
+`origin`, and `neighbor_of`.
 `formatted` is the ready-to-display IEEE-style reference string for that citation.
+`is_cited` is `true` only when the response text references that citation's inline
+marker (e.g. `[1]`). When a retrieved chunk was expanded as a ±1 document neighbor,
+`origin` is `"neighbor"` and `neighbor_of` holds the parent seed's `chunk_id`.
 Citation previews mask recognized personal identifiers before truncation.
 
 Common responses include `400` when the input guard rejects a message, `422`
@@ -490,8 +494,11 @@ reported as `disabled`.
 
 ## Telegram webhook
 
-When Telegram support is enabled, Telegram sends its update JSON to
-`POST /telegram/webhook` with the configured secret header. The endpoint
-acknowledges a valid update with `{"ok": true}` and processes it in a
-background task. A disabled integration returns `404`; an unset webhook secret
-returns `503`; an invalid secret returns `403`.
+When `TELEGRAM_ENABLED=true`, the API initializes the Telegram bot client during
+startup and, if both `TELEGRAM_WEBHOOK_URL` and `TELEGRAM_WEBHOOK_SECRET_TOKEN`
+are configured, registers the webhook with Telegram automatically. Telegram sends
+its update JSON to `POST /telegram/webhook` with the
+`X-Telegram-Bot-Api-Secret-Token` header. The endpoint acknowledges a valid
+update with `{"ok": true}` and processes it in a background task. A disabled
+integration returns `404`; an unset webhook secret returns `503`; an invalid
+secret returns `403`.
