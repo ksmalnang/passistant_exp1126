@@ -157,10 +157,15 @@ password. Other retrieval strategies log a warning and use their Qdrant path.
    and finds their entities (bounded by
    `GRAPH_RAG_MAX_ENTITY_FREQUENCY` to skip generic entities).
 2. Prefers entities named in the query (matching canonical `name`,
-   `normalized_name`, or word-bounded `aliases`) when any are found.
-3. Traverses at most `GRAPH_RAG_MAX_HOPS` typed relationships in both directions.
+   `normalized_name`, or word-bounded `aliases` of at least 3 characters,
+   suppressing shorter sub-span matches strictly contained inside a longer
+   matched entity name) when any are found.
+3. Traverses at most `GRAPH_RAG_MAX_HOPS` typed relationships in both directions
+   (starting strictly from specific query entities when present, ordered by
+   entity document frequency and confidence).
 4. Proposes at most `GRAPH_RAG_MAX_EXTRA_CHUNKS` extra chunk ids (default 4),
-   excluding every existing Qdrant candidate.
+   excluding every existing Qdrant candidate, ranked by IDF- and
+   provenance-weighted entity scores (`query` > `hop-1` > `chunk` / `hop-2`).
 5. Preserves all direct candidates. `RetrievalNode` hydrates proposed graph ids
    from Qdrant, dropping ids whose current text is missing. Graph chunks are
    marked `origin="graph"` and carry the shared entity names.

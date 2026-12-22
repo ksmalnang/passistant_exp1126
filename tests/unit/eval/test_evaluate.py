@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import re
 import signal
 import threading
 from pathlib import Path
@@ -598,6 +597,91 @@ async def test_run_evaluation_resumes_from_json_report_retrying_pipeline_failure
     assert report["aggregate"]["metrics"]["faithfulness"] == {"mean": 0.75, "scored": 2}
 
 
+async def test_run_evaluation_resumes_from_json_report_retrying_only_failed_metrics(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dataset_path, _ = _write_fixture_inputs(tmp_path, count=2)
+    report_path = tmp_path / "reports" / "partial_metric.json"
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    report_path.write_text(
+        json.dumps(
+            {
+                "usage": {"chat_requests": 4, "total_tokens": 200, "cost_usd": 0.01},
+                "samples": [
+                    {
+                        "id": "q_001",
+                        "user_input": "Pertanyaan 1?",
+                        "response": "Jawaban 1",
+                        "retrieved_contexts": ["ctx 1"],
+                        "retrieved_chunks": [],
+                        "scores": {
+                            "faithfulness": 1.0,
+                            "context_recall": 1.0,
+                            "factual_correctness(mode=f1)": 0.8,
+                        },
+                        "failures": {},
+                    },
+                    {
+                        "id": "q_002",
+                        "user_input": "Pertanyaan 2?",
+                        "response": "Jawaban 2",
+                        "retrieved_contexts": ["ctx 2"],
+                        "retrieved_chunks": [],
+                        "scores": {
+                            "faithfulness": 1.0,
+                            "context_recall": 1.0,
+                        },
+                        "failures": {
+                            "factual_correctness(mode=f1)": "RAGAS returned no score",
+                        },
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    scored_calls: list[tuple[str, list[str]]] = []
+
+    class FailIfPipelineCalled:
+        def __init__(self, **_: Any) -> None:
+            raise AssertionError("LivePipeline should not initialize when resuming saved responses")
+
+    async def fake_aevaluate(*, dataset: Any, metrics: Any, **_: Any) -> _FakeOutcome:
+        names = [
+            f"{m.name}(mode={m.mode})" if getattr(m, "mode", None) else m.name for m in metrics
+        ]
+        scored_calls.append((dataset.samples[0].user_input, names))
+        return _FakeOutcome(dataset=dataset, scores=[dict.fromkeys(names, 0.6)])
+
+    monkeypatch.setattr("src.eval.evaluate._index_info", lambda *_, **__: ("col", 10, None))
+    monkeypatch.setattr("src.eval.evaluate.LivePipeline", FailIfPipelineCalled)
+    monkeypatch.setattr("ragas.aevaluate", fake_aevaluate)
+
+    report = await run_evaluation(
+        EvaluationConfig(
+            dataset_path=dataset_path,
+            mode="live",
+            output_dir=tmp_path / "reports",
+            resume_from=report_path,
+            openrouter=OpenRouterSettings(api_key="test-key"),
+        )
+    )
+
+    assert scored_calls == [("Pertanyaan 2?", ["factual_correctness(mode=f1)"])]
+    assert report["samples"][1]["scores"] == {
+        "faithfulness": 1.0,
+        "context_recall": 1.0,
+        "factual_correctness(mode=f1)": 0.6,
+    }
+    assert report["samples"][1]["failures"] == {}
+    assert report["aggregate"]["metrics"]["factual_correctness(mode=f1)"] == {
+        "mean": 0.7,
+        "scored": 2,
+    }
+
+
 def test_cli_parses_resume_flag_and_two_stage_interrupt_handler(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -696,6 +780,100 @@ def test_cli_parses_and_forwards_concurrency_for_evaluate_and_sweep() -> None:
     sweep_args = parse_args(["sweep", "--dataset", "d.jsonl", "--concurrency", "3"])
     assert sweep_args.concurrency == 3
     assert _passthrough_args(sweep_args) == ["--concurrency", "3"]
+
+
+async def test_run_evaluation_passage_recall_only_skips_ragas_and_openrouter(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cache_dir = tmp_path / "ocr_cache" / "doc-1"
+    cache_dir.mkdir(parents=True)
+    (cache_dir / "pages.json").write_text(
+        json.dumps({"pages": [{"page": 1, "extracted_text": "Minimal lulus 144 SKS."}]}),
+        encoding="utf-8",
+    )
+    samples = [
+        DatasetSample(
+            id="q_001",
+            user_input="Syarat lulus?",
+            reference="Minimal lulus 144 SKS.",
+            reference_contexts=("Minimal lulus 144 SKS.",),
+            metadata={"answerable": True, "source_doc_ids": ["doc-1"]},
+        )
+    ]
+    dataset_path = tmp_path / "testset.jsonl"
+    write_dataset(dataset_path, samples)
+    fixture_path = tmp_path / "responses.json"
+    fixture_path.write_text(
+        json.dumps(
+            {
+                "q_001": {
+                    "response": "",
+                    "retrieved_contexts": ["Minimal lulus 144 SKS."],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    async def fail_ragas(**_: Any) -> Any:
+        raise AssertionError("aevaluate should not be called when only passage_recall is requested")
+
+    monkeypatch.setattr("ragas.aevaluate", fail_ragas)
+
+    report = await run_evaluation(
+        EvaluationConfig(
+            dataset_path=dataset_path,
+            mode="fixture",
+            fixture_path=fixture_path,
+            output_dir=tmp_path / "reports",
+            run_name="passage_only",
+            metrics=("passage_recall",),
+            ocr_cache_dir=tmp_path / "ocr_cache",
+            openrouter=None,
+        )
+    )
+
+    assert report["run"]["models"]["judge"] == "none (deterministic)"
+    assert report["aggregate"]["metrics"] == {"passage_recall": {"mean": 1.0, "scored": 1}}
+    assert report["samples"][0]["scores"] == {"passage_recall": 1.0}
+
+
+def test_cli_parses_metrics_and_ocr_cache_for_evaluate_and_sweep() -> None:
+    eval_args = parse_args(
+        [
+            "evaluate",
+            "--dataset",
+            "d.jsonl",
+            "--metrics",
+            "passage_recall",
+            "faithfulness",
+            "--ocr-cache",
+            "custom/cache",
+        ]
+    )
+    assert eval_args.metrics == ["passage_recall", "faithfulness"]
+    assert eval_args.ocr_cache == Path("custom/cache")
+
+    sweep_args = parse_args(
+        [
+            "sweep",
+            "--dataset",
+            "d.jsonl",
+            "--metrics",
+            "passage_recall",
+            "--ocr-cache",
+            "custom/cache",
+        ]
+    )
+    assert _passthrough_args(sweep_args) == [
+        "--metrics",
+        "passage_recall",
+        "--ocr-cache",
+        str(Path("custom/cache")),
+        "--concurrency",
+        "4",
+    ]
 
 
 def test_build_metrics_configures_retries_and_high_coverage_decomposition() -> None:
@@ -818,10 +996,12 @@ async def test_run_evaluation_marks_empty_response_unscored_without_calling_raga
     }
 
 
-async def test_run_evaluation_uses_timestamp_subfolder_for_default_output_dir(
+async def test_run_evaluation_uses_dataset_and_strategy_subfolder_for_default_output_dir(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from src.config import get_settings
+
     work_dir = tmp_path.resolve()
     dataset_path, fixture_path = _write_fixture_inputs(work_dir, count=1)
 
@@ -834,32 +1014,36 @@ async def test_run_evaluation_uses_timestamp_subfolder_for_default_output_dir(
         )
 
     monkeypatch.setattr("ragas.aevaluate", fake_aevaluate)
+    monkeypatch.setenv("RETRIEVAL_STRATEGY", "reranker")
+    get_settings.cache_clear()
 
-    with monkeypatch.context() as mp:
-        mp.chdir(work_dir)
-        report = await run_evaluation(
-            EvaluationConfig(
-                dataset_path=dataset_path,
-                mode="fixture",
-                fixture_path=fixture_path,
-                run_name="default_dir_run",
-                openrouter=OpenRouterSettings(api_key="test-key"),
+    try:
+        with monkeypatch.context() as mp:
+            mp.chdir(work_dir)
+            report = await run_evaluation(
+                EvaluationConfig(
+                    dataset_path=dataset_path,
+                    mode="fixture",
+                    fixture_path=fixture_path,
+                    run_name="default_dir_run",
+                    openrouter=OpenRouterSettings(api_key="test-key"),
+                )
             )
-        )
 
-        json_path = Path(report["artifacts"]["json"])
-        assert json_path.parent.parent == DEFAULT_OUTPUT_DIR
-        assert re.fullmatch(r"\d{12}", json_path.parent.name)
-        assert json_path.is_file()
+            json_path = Path(report["artifacts"]["json"])
+            assert json_path.parent == DEFAULT_OUTPUT_DIR / "testset" / "reranker"
+            assert json_path.is_file()
+    finally:
+        get_settings.cache_clear()
 
 
-async def test_run_evaluation_resume_stays_in_existing_timestamp_subfolder(
+async def test_run_evaluation_resume_stays_in_existing_dataset_strategy_subfolder(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     work_dir = tmp_path.resolve()
     dataset_path, fixture_path = _write_fixture_inputs(work_dir, count=2)
-    run_folder = DEFAULT_OUTPUT_DIR / "202612140155"
+    run_folder = DEFAULT_OUTPUT_DIR / "testset" / "reranker"
 
     async def fake_aevaluate(*, dataset: Any, **_: Any) -> _FakeOutcome:
         return _FakeOutcome(dataset=dataset, scores=[{"faithfulness": 0.5}])

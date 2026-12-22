@@ -22,6 +22,7 @@ from src.eval.models import (
     EvaluationConfig,
     RunContext,
     SampleResult,
+    is_default_reports_dir,
     resolve_output_dir,
 )
 from src.eval.reporting import build_report, write_report
@@ -162,7 +163,16 @@ def main() -> None:
     parser.add_argument("--timeout", type=int, default=600)
     parser.add_argument("--skip-batches", type=int, default=0)
     args = parser.parse_args()
-    output_dir = resolve_output_dir(args.output_dir)
+    from src.config import get_settings
+
+    strategy = (
+        get_settings().RETRIEVAL_STRATEGY if is_default_reports_dir(args.output_dir) else None
+    )
+    output_dir = resolve_output_dir(
+        args.output_dir,
+        dataset_name=args.dataset.stem,
+        strategy=strategy,
+    )
 
     rows = read_rows(args.dataset)
     batch_dir = Path(".tmp_probe/batches")

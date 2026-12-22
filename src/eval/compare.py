@@ -13,7 +13,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from src.eval.models import resolve_output_dir
+from src.eval.models import DEFAULT_OUTPUT_FORMATS, resolve_output_dir, resolve_output_formats
 
 logger = logging.getLogger(__name__)
 
@@ -139,23 +139,36 @@ def render_comparison_markdown(comparison: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _comparison_dataset_name(comparison: dict[str, Any]) -> str | None:
+    datasets = comparison.get("datasets") or []
+    if len(datasets) != 1:
+        return None
+    dataset = str(datasets[0].get("dataset") or "").strip()
+    return Path(dataset).stem if dataset else None
+
+
 def write_comparison(
     comparison: dict[str, Any],
     output_dir: Path,
     name: str | None = None,
+    *,
+    formats: Sequence[str] = DEFAULT_OUTPUT_FORMATS,
 ) -> dict[str, Path]:
-    """Write the comparison as JSON, tidy CSV, and Markdown."""
+    """Write the comparison in the requested formats (JSON by default)."""
     stem = name or f"comparison_{datetime.now(UTC):%Y%m%d_%H%M%S}"
-    output_dir = resolve_output_dir(output_dir)
+    output_dir = resolve_output_dir(output_dir, dataset_name=_comparison_dataset_name(comparison))
     output_dir.mkdir(parents=True, exist_ok=True)
-    paths = {
-        "json": output_dir / f"{stem}.json",
-        "csv": output_dir / f"{stem}.csv",
-        "markdown": output_dir / f"{stem}.md",
-    }
+    selected_formats = resolve_output_formats(formats)
+    paths: dict[str, Path] = {"json": output_dir / f"{stem}.json"}
+    if "csv" in selected_formats:
+        paths["csv"] = output_dir / f"{stem}.csv"
+    if "markdown" in selected_formats:
+        paths["markdown"] = output_dir / f"{stem}.md"
     paths["json"].write_text(json.dumps(comparison, indent=2, ensure_ascii=False), encoding="utf-8")
-    paths["markdown"].write_text(render_comparison_markdown(comparison), encoding="utf-8")
-    _write_csv(comparison, paths["csv"])
+    if "markdown" in paths:
+        paths["markdown"].write_text(render_comparison_markdown(comparison), encoding="utf-8")
+    if "csv" in paths:
+        _write_csv(comparison, paths["csv"])
     logger.info("Wrote comparison artifacts: %s", ", ".join(str(path) for path in paths.values()))
     return paths
 
@@ -180,11 +193,12 @@ def sweep_strategies(
     """
     root = repo_root()
     dataset = dataset.resolve()
-    output_dir = resolve_output_dir(output_dir)
+    output_dir = resolve_output_dir(output_dir, dataset_name=dataset.stem)
     output_dir = output_dir if output_dir.is_absolute() else root / output_dir
 
     report_paths: list[Path] = []
     for strategy in strategies:
+        strategy_dir = output_dir / strategy
         run_name = f"{datetime.now(UTC):%Y%m%d_%H%M%S}_{dataset.stem}_{strategy}"
         command = [
             sys.executable,
@@ -196,7 +210,7 @@ def sweep_strategies(
             "--mode",
             "live",
             "--output-dir",
-            str(output_dir),
+            str(strategy_dir),
             "--run-name",
             run_name,
             *extra_args,
@@ -208,7 +222,7 @@ def sweep_strategies(
             env={**os.environ, "RETRIEVAL_STRATEGY": strategy},
             check=True,
         )
-        report_paths.append(output_dir / f"{run_name}.json")
+        report_paths.append(strategy_dir / f"{run_name}.json")
     return report_paths
 
 

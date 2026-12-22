@@ -103,15 +103,19 @@ def _load_report_as_checkpoint(
         failures = sample.get("failures") or {}
         if "pipeline" in failures:
             continue
+        response_text = str(sample.get("response") or "")
+        has_retryable_metric_failure = bool(response_text.strip()) and any(
+            reason != "Empty response" for reason in failures.values()
+        )
         records[sample["id"]] = {
             "id": sample["id"],
             "user_input": sample.get("user_input", ""),
-            "response": sample.get("response", ""),
+            "response": response_text,
             "retrieved_contexts": list(sample.get("retrieved_contexts") or []),
             "retrieved_chunks": list(sample.get("retrieved_chunks") or []),
             "scores": dict(sample.get("scores") or {}),
             "failures": dict(failures),
-            "scored": True,
+            "scored": not has_retryable_metric_failure,
         }
     usage = payload.get("usage")
     return records, usage if isinstance(usage, dict) else None

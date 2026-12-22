@@ -25,9 +25,7 @@ def order_chunk_windows(chunks: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
     seeds = [chunk for chunk in chunks if chunk.get("origin") != "neighbor"]
     seed_ranks = {
-        str(chunk["chunk_id"]): rank
-        for rank, chunk in enumerate(seeds)
-        if chunk.get("chunk_id")
+        str(chunk["chunk_id"]): rank for rank, chunk in enumerate(seeds) if chunk.get("chunk_id")
     }
     fallback_rank = len(chunks)
 
@@ -153,7 +151,12 @@ class ResponseContextBuilder:
             header = f"[{citation_id}] {citation}"
             if breadcrumb := chunk.get("breadcrumb"):
                 header = f"{header} :: {breadcrumb}"
-            section_parts = [f"{header} (score: {final_score:.2f})"]
+            score_label = (
+                "adjacent context - continuation only"
+                if chunk.get("origin") == "neighbor"
+                else f"score: {final_score:.2f}"
+            )
+            section_parts = [f"{header} ({score_label})"]
             if text:
                 section_parts.append(text)
             lines.append("\n".join(section_parts))
@@ -231,8 +234,7 @@ class CitationBuilder:
             [chunk for chunk in retrieved_chunks if not self._is_weak_chunk(chunk)], citation_limit
         )
         return [
-            {**chunk, "citation_id": index}
-            for index, chunk in enumerate(valid_chunks, start=1)
+            {**chunk, "citation_id": index} for index, chunk in enumerate(valid_chunks, start=1)
         ]
 
     def build(
@@ -274,9 +276,7 @@ class CitationBuilder:
         """Format the available citation metadata as an IEEE-style reference."""
         title = citation.title or citation.filename or "Retrieved document"
         stem = citation.filename.rsplit(".", 1)[0] if citation.filename else ""
-        has_source = bool(
-            citation.filename and citation.filename != title and stem != title
-        )
+        has_source = bool(citation.filename and citation.filename != title and stem != title)
         if has_source:
             reference = f'[{citation.id}] "{title}," {citation.filename},'
         else:

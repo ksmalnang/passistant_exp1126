@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import csv
-import re
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -84,6 +83,23 @@ def test_breakdown_groups_by_metadata_value() -> None:
     assert breakdown["multi_doc"]["metrics"]["faithfulness"]["mean"] == 0.0
 
 
+def test_write_report_defaults_to_json_only(tmp_path: Path) -> None:
+    report = _report([_result("q_001", question_type="simple", faithfulness=1.0)])
+    config = EvaluationConfig(
+        dataset_path=Path("tests/fixtures/example.jsonl"),
+        output_dir=tmp_path,
+        run_name="json_only",
+    )
+
+    paths = write_report(report, config)
+
+    assert set(paths) == {"json"}
+    assert set(report["artifacts"]) == {"json"}
+    assert paths["json"].exists()
+    assert not (tmp_path / "json_only.csv").exists()
+    assert not (tmp_path / "json_only.md").exists()
+
+
 def test_markdown_and_csv_contain_the_metric_table(tmp_path: Path) -> None:
     report = _report([_result("q_001", question_type="simple", faithfulness=1.0)])
 
@@ -94,6 +110,7 @@ def test_markdown_and_csv_contain_the_metric_table(tmp_path: Path) -> None:
         dataset_path=Path("tests/fixtures/example.jsonl"),
         output_dir=tmp_path,
         run_name="run1",
+        output_formats=("json", "csv", "markdown"),
     )
     paths = write_report(report, config)
 
@@ -115,8 +132,11 @@ def test_metric_failed_on_every_sample_is_still_reported(tmp_path: Path) -> None
         dataset_path=Path("tests/fixtures/example.jsonl"),
         output_dir=tmp_path,
         run_name="run2",
+        output_formats=("csv",),
     )
-    header = write_report(report, config)["csv"].read_text(encoding="utf-8").splitlines()[0]
+    paths = write_report(report, config)
+    assert paths["json"].exists() and "markdown" not in paths
+    header = paths["csv"].read_text(encoding="utf-8").splitlines()[0]
     assert "faithfulness" in header
 
 
@@ -142,29 +162,38 @@ def test_aggregate_excludes_pipeline_failure_from_metric_columns(tmp_path: Path)
         dataset_path=Path("tests/fixtures/example.jsonl"),
         output_dir=tmp_path,
         run_name="run3",
+        output_formats=("all",),
     )
     rows = list(csv.DictReader(write_report(report, config)["csv"].open(encoding="utf-8")))
     assert "pipeline" not in rows[0]
     assert "pipeline" in rows[1]["failed_metrics"]
 
 
-def test_resolve_output_dir_groups_default_reports_root_by_yyyymmddhhmm(tmp_path: Path) -> None:
-    fixed = datetime(2026, 12, 14, 4, 15, 30)
+def test_resolve_output_dir_groups_default_reports_root_by_dataset_and_strategy(
+    tmp_path: Path,
+) -> None:
     repo_root = Path(__file__).resolve().parents[3]
 
-    assert resolve_output_dir(DEFAULT_OUTPUT_DIR, now=fixed) == Path(
-        "src/eval/reports/202612140415"
+    assert resolve_output_dir(DEFAULT_OUTPUT_DIR, dataset_name="20261213_221650.jsonl") == Path(
+        "src/eval/reports/20261213_221650"
     )
+    assert resolve_output_dir(
+        DEFAULT_OUTPUT_DIR, dataset_name="20261213_221650", strategy="rrf"
+    ) == Path("src/eval/reports/20261213_221650/rrf")
     assert (
-        resolve_output_dir(repo_root / DEFAULT_OUTPUT_DIR, now=fixed)
-        == repo_root / DEFAULT_OUTPUT_DIR / "202612140415"
+        resolve_output_dir(
+            repo_root / DEFAULT_OUTPUT_DIR, dataset_name="testset.jsonl", strategy="reranker"
+        )
+        == repo_root / DEFAULT_OUTPUT_DIR / "testset" / "reranker"
     )
-    assert resolve_output_dir(tmp_path / "custom", now=fixed) == tmp_path / "custom"
-    nested = DEFAULT_OUTPUT_DIR / "202612140415"
-    assert resolve_output_dir(nested, now=fixed) == nested
+    assert resolve_output_dir(tmp_path / "custom", dataset_name="testset", strategy="rrf") == (
+        tmp_path / "custom"
+    )
+    nested = DEFAULT_OUTPUT_DIR / "testset"
+    assert resolve_output_dir(nested, dataset_name="testset", strategy="rrf") == nested
 
 
-def test_write_report_places_default_runs_inside_timestamp_folder(
+def test_write_report_places_default_runs_inside_dataset_and_strategy_folder(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -175,6 +204,8 @@ def test_write_report_places_default_runs_inside_timestamp_folder(
         mp.chdir(tmp_path.resolve())
         paths = write_report(report, config)
 
-        assert paths["json"].parent.parent == DEFAULT_OUTPUT_DIR
-        assert re.fullmatch(r"\d{12}", paths["json"].parent.name)
-        assert paths["json"].is_file() and paths["csv"].is_file() and paths["markdown"].is_file()
+        assert paths["json"].parent == DEFAULT_OUTPUT_DIR / "example" / "rrf"
+        assert set(paths) == {"json"}
+        assert paths["json"].is_file()
+        assert not (paths["json"].with_suffix(".csv")).exists()
+        assert not (paths["json"].with_suffix(".md")).exists()

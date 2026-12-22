@@ -10,7 +10,13 @@ import os
 from pathlib import Path
 from typing import Any
 
-from src.eval.models import EvaluationConfig, RunContext, SampleResult, resolve_output_dir
+from src.eval.models import (
+    EvaluationConfig,
+    RunContext,
+    SampleResult,
+    resolve_output_dir,
+    resolve_output_formats,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -71,22 +77,30 @@ def write_report(
     *,
     checkpoint_path: Path | None = None,
 ) -> dict[str, Path]:
-    """Write the report atomically as JSON, CSV, and Markdown; return artifact paths."""
+    """Write the report atomically in the requested formats (JSON by default)."""
     name = report["run"]["name"]
-    output_dir = resolve_output_dir(config.output_dir)
-    paths = {
-        "json": output_dir / f"{name}.json",
-        "csv": output_dir / f"{name}.csv",
-        "markdown": output_dir / f"{name}.md",
-    }
+    strategy = str(report["run"].get("retrieval", {}).get("strategy") or "").strip() or None
+    output_dir = resolve_output_dir(
+        config.output_dir,
+        dataset_name=config.dataset_path.stem,
+        strategy=strategy,
+    )
+    formats = resolve_output_formats(config.output_formats)
+    paths: dict[str, Path] = {"json": output_dir / f"{name}.json"}
+    if "csv" in formats:
+        paths["csv"] = output_dir / f"{name}.csv"
+    if "markdown" in formats:
+        paths["markdown"] = output_dir / f"{name}.md"
     if checkpoint_path is not None:
         paths["checkpoint"] = checkpoint_path
     report["artifacts"] = {key: str(path) for key, path in paths.items()}
     output_dir.mkdir(parents=True, exist_ok=True)
 
     _atomic_write_text(paths["json"], json.dumps(report, indent=2, ensure_ascii=False))
-    _write_samples_csv(report, paths["csv"])
-    _atomic_write_text(paths["markdown"], render_markdown(report))
+    if "csv" in paths:
+        _write_samples_csv(report, paths["csv"])
+    if "markdown" in paths:
+        _atomic_write_text(paths["markdown"], render_markdown(report))
     logger.info("Wrote report artifacts: %s", ", ".join(str(path) for path in paths.values()))
     return paths
 

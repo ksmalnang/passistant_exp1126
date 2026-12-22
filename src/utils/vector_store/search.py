@@ -22,7 +22,9 @@ class SearchOperations:
 
     _RRF_RELATIVE_KEEP_RATIO = 0.5
     _RERANKER_FINAL_SCORE_THRESHOLD = 0.0
-    _SEARCH_RESULT_SCHEMA_VERSION = "chunk-index-v4"
+    _RERANKER_MIN_SCORE = 0.10
+    _RERANKER_RELATIVE_KEEP_RATIO = 0.25
+    _SEARCH_RESULT_SCHEMA_VERSION = "chunk-index-v5"
     client: QdrantClient
     cache: RedisCache
     retrieval_strategy: RetrievalStrategy
@@ -428,12 +430,25 @@ class SearchOperations:
             return []
 
         if self.retrieval_strategy == "reranker":
-            return [
+            positive = [
                 result
                 for result in results
                 if float(result.get("reranker_score", result.get("score", 0.0)))
                 > self._RERANKER_FINAL_SCORE_THRESHOLD
             ]
+            if not positive:
+                return []
+            top_score = float(positive[0].get("reranker_score", positive[0].get("score", 0.0)))
+            cutoff = max(
+                self._RERANKER_MIN_SCORE,
+                top_score * self._RERANKER_RELATIVE_KEEP_RATIO,
+            )
+            filtered = [
+                result
+                for result in positive
+                if float(result.get("reranker_score", result.get("score", 0.0))) >= cutoff
+            ]
+            return filtered or positive[:1]
 
         if self.retrieval_strategy == "rrf":
             top_score = float(results[0].get("rrf_score") or results[0].get("score") or 0.0)

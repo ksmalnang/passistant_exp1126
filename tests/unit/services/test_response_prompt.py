@@ -14,3 +14,4 @@ def test_response_prompt_renders_and_documents_course_codes() -> None:
     assert "Previous-turn evidence" in rendered
     assert "citation ID" in rendered
     assert "Answer ONLY what the user actually asked" in rendered
+    assert "adjacent context - continuation only" in rendered

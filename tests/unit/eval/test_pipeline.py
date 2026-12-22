@@ -165,3 +165,50 @@ async def test_live_pipeline_marks_retrieval_error_as_pipeline_failure(
     assert results[0].response == ""
     assert results[0].retrieved_contexts == []
     assert results[0].failures == {"pipeline": "Retrieval failed due to Qdrant outage"}
+
+
+async def test_live_pipeline_can_skip_response_generation_and_records_chunk_spans(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    chunks = [
+        {
+            "chunk_id": "doc1:chunk:0",
+            "document_id": "doc1",
+            "start_char": 10,
+            "end_char": 22,
+            "text": "Konteks kuat",
+            "score": 0.9,
+            "filename": "a.pdf",
+        }
+    ]
+    generated = _patch_live_dependencies(monkeypatch, {"retrieved_chunks": chunks})
+
+    result = await LivePipeline().run_one(_sample(), generate_responses=False)
+
+    assert generated == []
+    assert result.response == ""
+    assert result.retrieved_contexts == ["Konteks kuat"]
+    assert result.retrieved_chunks[0]["document_id"] == "doc1"
+    assert result.retrieved_chunks[0]["start_char"] == 10
+    assert result.retrieved_chunks[0]["end_char"] == 22
+    assert result.retrieved_chunks[0]["in_context"] is True
+
+
+def test_load_fixtures_reads_saved_evaluation_report_json(tmp_path: Path) -> None:
+    report_path = tmp_path / "report.json"
+    report_path.write_text(
+        '{"run": {"name": "r1"}, "samples": [{"id": "q_001", "response": "ok", '
+        '"retrieved_contexts": ["ctx"], "retrieved_chunks": [{"chunk_id": "c1"}]}]}',
+        encoding="utf-8",
+    )
+
+    loaded = load_fixtures(report_path)
+    assert loaded == {
+        "q_001": {
+            "response": "ok",
+            "retrieved_contexts": ["ctx"],
+            "retrieved_chunks": [{"chunk_id": "c1"}],
+        }
+    }
+    results = apply_fixtures([_sample()], loaded)
+    assert results[0].retrieved_chunks == [{"chunk_id": "c1"}]

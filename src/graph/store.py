@@ -27,6 +27,52 @@ ALLOWED_RELATIONSHIP_TYPES = frozenset(
 )
 
 
+_SHORT_QUERY_STOPWORDS = frozenset(
+    {
+        "ada",
+        "and",
+        "apa",
+        "dan",
+        "for",
+        "ini",
+        "itu",
+        "kak",
+        "kan",
+        "min",
+        "not",
+        "nya",
+        "per",
+        "pun",
+        "tak",
+        "the",
+    }
+)
+
+
+def _normalize_query_text(text: str) -> str:
+    return " ".join(re.findall(r"[a-z0-9]+", text.lower()))
+
+
+def _drop_contained_spans(
+    matched_spans: dict[str, list[tuple[int, int]]],
+) -> set[str]:
+    """Drop entities whose query matches all sit strictly inside a longer entity match."""
+    all_spans = [span for spans in matched_spans.values() for span in spans]
+    kept: set[str] = set()
+    for eid, spans in matched_spans.items():
+        if any(
+            not any(
+                other_start <= start
+                and end <= other_end
+                and (other_start, other_end) != (start, end)
+                for other_start, other_end in all_spans
+            )
+            for start, end in spans
+        ):
+            kept.add(eid)
+    return kept
+
+
 def text_hash(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
@@ -267,18 +313,20 @@ class GraphStore:
                 for row in result:
                     found[row["entity_id"]] = {**dict(row), "source": "chunk"}
             if query_linking and query:
-                normalized_query = " ".join(re.findall(r"[a-z0-9]+", query.lower()))
+                normalized_query = _normalize_query_text(query)
                 result = session.run(
                     """
                     MATCH (e:Entity)
-                    WHERE size(e.normalized_name) >= 4
-                      AND (
-                        $query_text CONTAINS e.normalized_name
-                        OR ANY(
-                          alias IN coalesce(e.aliases, [])
-                          WHERE size(alias) >= 4 AND $query_text CONTAINS toLower(alias)
-                        )
-                      )
+                    WHERE (size(e.normalized_name) >= 3 AND $query_text CONTAINS e.normalized_name)
+                       OR ANY(
+                         alias IN coalesce(e.aliases, [])
+                         WHERE size(alias) >= 3
+                           AND $query_text CONTAINS replace(
+                             replace(replace(replace(toLower(alias), '-', ' '), '/', ' '), '&', ' '),
+                             '.',
+                             ' '
+                           )
+                       )
                     OPTIONAL MATCH (e)<-[:MENTIONS]-(other:Chunk)
                     WITH e, count(other) AS df
                     WHERE df <= $max_frequency
@@ -293,25 +341,34 @@ class GraphStore:
                     limit=max_entities * 3,
                     timeout=self.timeout_seconds,
                 )
+                query_matches: dict[str, dict[str, Any]] = {}
+                matched_spans: dict[str, list[tuple[int, int]]] = {}
                 for row in result:
-                    candidates = [
-                        row.get("normalized_name") or "",
-                        *[
-                            " ".join(re.findall(r"[a-z0-9]+", str(alias).lower()))
-                            for alias in (row.get("aliases") or [])
-                        ],
-                    ]
-                    if not any(
-                        len(candidate) >= 4
-                        and re.search(
+                    candidates = {
+                        _normalize_query_text(str(value))
+                        for value in (row.get("normalized_name") or "", *(row.get("aliases") or []))
+                        if value
+                    }
+                    spans: list[tuple[int, int]] = []
+                    for candidate in candidates:
+                        if len(candidate) < 3 or candidate in _SHORT_QUERY_STOPWORDS:
+                            continue
+                        for match in re.finditer(
                             rf"(?<![a-z0-9]){re.escape(candidate)}(?![a-z0-9])",
                             normalized_query,
-                        )
-                        for candidate in candidates
-                    ):
+                        ):
+                            spans.append(match.span())
+                    if not spans:
                         continue
-                    found[row["entity_id"]] = {**dict(row), "source": "query"}
-        ordered = sorted(found.values(), key=lambda item: item.get("source") != "query")
+                    eid = row["entity_id"]
+                    query_matches[eid] = {**dict(row), "source": "query"}
+                    matched_spans[eid] = spans
+                for eid in _drop_contained_spans(matched_spans):
+                    found[eid] = query_matches[eid]
+        ordered = sorted(
+            found.values(),
+            key=lambda item: (item.get("source") != "query", int(item.get("df") or 0)),
+        )
         return ordered[:max_entities]
 
     def expand_entities(
@@ -342,6 +399,7 @@ class GraphStore:
                     WHERE df <= $max_frequency
                     RETURN DISTINCT n.entity_id AS entity_id, n.name AS name,
                            n.entity_type AS entity_type, df, rel, evidence, confidence
+                    ORDER BY df ASC, coalesce(confidence, 1.0) DESC, entity_id ASC
                     LIMIT $limit
                     """,
                     frontier=frontier,
@@ -367,30 +425,44 @@ class GraphStore:
         entity_ids: list[str],
         exclude_chunk_ids: list[str],
         limit: int,
+        entity_weights: dict[str, float] | None = None,
     ) -> list[dict[str, Any]]:
-        """Return source chunks mentioning expanded entities, ranked by shared entities."""
+        """Return source chunks mentioning expanded entities, ranked by weighted entity match."""
         if not entity_ids or limit <= 0:
             return []
+        weights = {eid: float(weight) for eid, weight in (entity_weights or {}).items()}
         with self._driver.session(database=self.database) as session:
             result = session.run(
                 """
                 MATCH (c:Chunk)-[:MENTIONS]->(e:Entity)
                 WHERE e.entity_id IN $entity_ids
                   AND NOT c.chunk_id IN $exclude
-                WITH c, count(DISTINCT e) AS shared,
-                     collect(DISTINCT e.name)[..6] AS entities
-                RETURN c.chunk_id AS chunk_id, c.text AS text, c.filename AS filename,
+                WITH DISTINCT c, e
+                WITH c, e, coalesce($weights[e.entity_id], 1.0) AS weight
+                ORDER BY weight DESC, e.name ASC
+                WITH c,
+                     count(e) AS shared,
+                     sum(weight) AS graph_score,
+                     collect(e.name)[..6] AS entities
+                RETURN c.chunk_id AS chunk_id, c.filename AS filename,
                        c.page AS page, c.document_id AS document_id,
-                       shared, entities
-                ORDER BY shared DESC, c.document_id, c.chunk_index
+                       shared, graph_score, entities
+                ORDER BY graph_score DESC, shared DESC, c.document_id, c.chunk_index
                 LIMIT $limit
                 """,
                 entity_ids=entity_ids,
                 exclude=exclude_chunk_ids,
+                weights=weights,
                 limit=limit,
                 timeout=self.timeout_seconds,
             )
-            return [dict(row) for row in result]
+            rows: list[dict[str, Any]] = []
+            for row in result:
+                item = dict(row)
+                if item.get("graph_score") is not None:
+                    item["graph_score"] = round(float(item["graph_score"]), 4)
+                rows.append(item)
+            return rows
 
     def stats(self) -> dict[str, Any]:
         with self._driver.session(database=self.database) as session:

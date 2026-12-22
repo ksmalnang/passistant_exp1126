@@ -192,22 +192,26 @@ uv run ragas-eval evaluate --dataset testset.jsonl --mode live --top-k 8
 
 ## Metrics
 
-Setiap evaluasi menjalankan tiga metrik RAGAS:
+Setiap evaluasi menjalankan tiga metrik RAGAS, ditambah metrik deterministik `passage_recall`
+otomatis apabila direktori OCR cache (`data/processed/ocr_cache`) tersedia (atau dipilih via
+`--metrics`):
 
-| Metrik | Field yang dipakai |
-|---|---|
-| `faithfulness` | `user_input`, `response`, `retrieved_contexts` |
-| `context_recall` | `user_input`, `retrieved_contexts`, `reference` |
-| `factual_correctness(mode=f1)` | `response`, `reference` |
+| Metrik | Tipe | Field yang dipakai |
+|---|---|---|
+| `faithfulness` | LLM judge (OpenRouter) | `user_input`, `response`, `retrieved_contexts` |
+| `context_recall` | LLM judge (OpenRouter) | `user_input`, `retrieved_contexts`, `reference` |
+| `factual_correctness(mode=f1)` | LLM judge (OpenRouter) | `response`, `reference` |
+| `passage_recall` | Deterministik (tanpa LLM, 0 biaya) | `reference_contexts`, `retrieved_contexts` / `retrieved_chunks`, OCR cache |
 
-Semua metrik dinilai oleh LLM judge dari OpenRouter (`Faithfulness` dan `ContextRecall` memakai
+Metrik RAGAS dinilai oleh LLM judge dari OpenRouter (`Faithfulness` dan `ContextRecall` memakai
 `max_retries=3`; `FactualCorrectness(mode="f1")` memakai `atomicity="low", coverage="high"` agar
 seluruh kalimat jawaban tetap tercakup tanpa memecah daftar/poin secara berlebihan). Sebelum dinilai, marker sitasi (`[1]`),
 penekanan Markdown (`**...**`), dan blok sumber di akhir jawaban dibersihkan terlebih dahulu.
+`passage_recall` mencocokkan span karakter kutipan referensi terhadap span konteks hasil retrieval di OCR cache lokal.
 Sampel dengan jawaban kosong atau gagal dihitung dicatat pada `failures` (`null`) dan **tidak**
 dihitung dalam rata-rata; jumlah sampel yang berhasil di-scoring dilaporkan pada field `scored`.
-Pada sampel `answerable: false`, `context_recall` tidak dijalankan sehingga rata-rata retrieval
-recall hanya mencerminkan pertanyaan yang memang memiliki bukti di korpus. Metrik yang gagal di
+Pada sampel `answerable: false`, `context_recall` dan `passage_recall` tidak dijalankan sehingga
+rata-rata retrieval recall hanya mencerminkan pertanyaan yang memang memiliki bukti di korpus. Metrik yang gagal di
 **semua** sampel tetap muncul dengan `mean: null` dan `scored: 0`, jadi tidak ada metrik yang
 hilang dari laporan.
 
@@ -292,8 +296,14 @@ reasoning tidak ikut terbuang saat membuat testset.
 ### evaluate
 
 ```bash
-# Fixture mode — memakai file responses
+# Fixture mode — memakai file responses atau laporan .json yang sudah tersimpan
 uv run ragas-eval evaluate --dataset testset.jsonl --mode fixture --fixture testset.responses.json
+
+# Passage Recall saja (0 biaya judge; jika --mode fixture, tidak perlu API key sama sekali)
+uv run ragas-eval evaluate --dataset testset.jsonl --mode fixture --fixture report.json --metrics passage_recall
+
+# Passage Recall live (hanya retrieval tanpa response LLM / judge LLM)
+uv run ragas-eval evaluate --dataset testset.jsonl --mode live --metrics passage_recall
 
 # Live mode — menjalankan pipeline untuk setiap pertanyaan
 uv run ragas-eval evaluate --dataset testset.jsonl --mode live
@@ -302,18 +312,22 @@ uv run ragas-eval evaluate --dataset testset.jsonl --mode live
 uv run ragas-eval evaluate --dataset testset.jsonl --mode live --strategy rrf --top-k 8
 
 # Melanjutkan evaluasi yang terhenti (Ctrl+C atau saldo OpenRouter habis)
-uv run ragas-eval evaluate --dataset testset.jsonl --mode live --resume src/eval/reports/<YYYYMMDDHHMM>/<run>.checkpoint.jsonl
+uv run ragas-eval evaluate --dataset testset.jsonl --mode live --resume src/eval/reports/<dataset>/<strategy>/<run>.checkpoint.jsonl
 ```
 
 | Flag | Default | Keterangan |
 |---|---|---|
 | `--dataset` | *(wajib)* | Path testset JSONL |
 | `--mode` | `fixture` | `fixture` (butuh `--fixture`) atau `live` |
-| `--fixture` | — | Responses JSON `{id: {response, retrieved_contexts}}` |
+| `--fixture` | — | Responses JSON `{id: {response, retrieved_contexts}}` atau laporan `.json` yang sudah ada |
 | `--run-name` | `YYYYMMDD_HHMMSS_<dataset>` | Nama dasar file laporan |
 | `--resume` | — | Path `.checkpoint.jsonl` atau laporan `.json` untuk melanjutkan run yang terhenti / mengulang sampel `failures.pipeline` |
-| `--output-dir` | `src/eval/reports/<YYYYMMDDHHMM>` | Direktori laporan (otomatis membuat subfolder waktu lokal saat memakai root `src/eval/reports`) |
+| `--output-dir` | `src/eval/reports/<dataset>/<strategy>` | Direktori laporan (otomatis membuat subfolder nama dataset & strategi saat memakai root `src/eval/reports`) |
 | `--concurrency` | `4` | Jumlah sampel yang diproses dan dinilai secara paralel (`1` untuk sekuensial ketat) |
+| `--metrics` | `all` jika OCR cache ada, selain itu `ragas` | Pilih metrik: `faithfulness`, `context_recall`, `factual_correctness`, `passage_recall`, `ragas`, `all` |
+| `--ocr-cache` | `data/processed/ocr_cache` | Direktori cache OCR untuk menghitung `passage_recall` |
+| `--corpus` | — | Opsional: `corpus.json` untuk membatasi `document_id` yang dimuat dari OCR cache |
+| `--formats` | `json` | Format output yang ditulis: `json`, `csv`, `markdown`, `all` (`json` selalu ditulis) |
 | `--strategy` | dari `.env` | Override `RETRIEVAL_STRATEGY` untuk run ini |
 | `--top-k` | dari `.env` | Override `RETRIEVAL_TOP_K` |
 | `--min-interval`, `--jitter`, `--max-retries`, `--backoff` | `0.3`, `0.15`, `6`, `2.0` | Kontrol pacing/retry OpenRouter (tidak dibaca dari `.env`) |
@@ -336,14 +350,15 @@ File `.checkpoint.jsonl` dihapus otomatis setelah seluruh sampel tuntas.
 Menggabungkan beberapa laporan evaluasi yang sudah ada menjadi satu perbandingan:
 
 ```bash
-uv run ragas-eval compare src/eval/reports/*/*_similarity.json src/eval/reports/*/*_rrf.json
+uv run ragas-eval compare src/eval/reports/*/*/*_similarity.json src/eval/reports/*/*/*_rrf.json
 ```
 
 | Flag | Default | Keterangan |
 |---|---|---|
 | `reports` | *(wajib)* | Satu atau lebih file laporan `.json` |
-| `--output-dir` | `src/eval/reports/<YYYYMMDDHHMM>` | Direktori output perbandingan |
+| `--output-dir` | `src/eval/reports/<dataset>` | Direktori output perbandingan (disimpan langsung di folder dataset tanpa subfolder strategi) |
 | `--name` | `comparison_<timestamp>` | Nama dasar file perbandingan |
+| `--formats` | `json` | Format output yang ditulis: `json`, `csv`, `markdown`, `all` (`json` selalu ditulis) |
 
 Laporan dikelompokkan per dataset, lalu per strategi. Jika satu strategi punya beberapa run,
 run dengan `started_at` terbaru yang dipakai. Baseline delta adalah strategi pertama yang ada
@@ -362,8 +377,9 @@ uv run ragas-eval sweep --dataset testset.jsonl --strategies similarity rrf
 |---|---|---|
 | `--dataset` | *(wajib)* | Path testset JSONL |
 | `--strategies` | `similarity rrf reranker` | Strategi yang diuji |
-| `--output-dir` | `src/eval/reports/<YYYYMMDDHHMM>` | Direktori laporan & perbandingan (satu subfolder per sweep) |
+| `--output-dir` | `src/eval/reports/<dataset>` | Direktori laporan & perbandingan (laporan tiap strategi di `<dataset>/<strategy>/`, perbandingan di `<dataset>/`) |
 | `--concurrency` | `4` | Jumlah sampel paralel per strategi (diteruskan ke setiap subprocess `evaluate`) |
+| `--metrics`, `--ocr-cache`, `--corpus`, `--formats` | ikut `evaluate` | Diteruskan ke setiap subprocess `evaluate` (mis. `--metrics passage_recall`, `--formats all`) |
 | `--name` | `comparison_<timestamp>` | Nama dasar file perbandingan |
 
 Setiap strategi berjalan di **proses terpisah** dengan environment `RETRIEVAL_STRATEGY` yang
@@ -374,12 +390,12 @@ di dalam satu proses akan diam-diam memakai strategi pertama.
 
 ## Artefak Output
 
-Setiap `evaluate` menulis tiga file ke `--output-dir` (secara default ke subfolder waktu lokal `src/eval/reports/<YYYYMMDDHHMM>/`):
+Secara default setiap `evaluate` (serta `compare` dan `sweep`) hanya menulis file **`.json`** ke `--output-dir` (secara default ke subfolder nama dataset dan strategi `src/eval/reports/<dataset>/<strategy>/`). Tambahkan `--formats csv`, `--formats markdown`, atau `--formats all` bila ingin menghasilkan `.csv` dan/atau `.md`:
 
 ```text
-src/eval/reports/202607161730/20260716_103042_testset.json
-src/eval/reports/202607161730/20260716_103042_testset.csv
-src/eval/reports/202607161730/20260716_103042_testset.md
+src/eval/reports/testset/reranker/20260716_103042_testset.json
+src/eval/reports/testset/reranker/20260716_103042_testset.csv   # dengan --formats csv / all
+src/eval/reports/testset/reranker/20260716_103042_testset.md    # dengan --formats markdown / all
 ```
 
 - **`.json`** — laporan lengkap dan machine-readable (schema di bawah)
@@ -438,7 +454,8 @@ dilaporkan karena klien LangChain tidak menyertakan field biaya.
 
 `compare` dan `sweep` menulis `comparison_<timestamp>.json`, `.csv` (format panjang:
 `dataset, sample_count, strategy, metric, mean, scored, best`), dan `.md` (tabel perbandingan
-plus delta terhadap baseline).
+plus delta terhadap baseline) langsung di `src/eval/reports/<dataset>/` (atau di `src/eval/reports/`
+bila membandingkan lebih dari satu dataset).
 
 ---
 
@@ -472,7 +489,7 @@ Kalau laporan untuk tiap strategi sudah ada (misalnya dijalankan manual dengan
 ```bash
 uv run ragas-eval evaluate --dataset testset.jsonl --mode live --strategy similarity
 uv run ragas-eval evaluate --dataset testset.jsonl --mode live --strategy rrf
-uv run ragas-eval compare src/eval/reports/*/*.json
+uv run ragas-eval compare src/eval/reports/*/*/*.json
 ```
 
 Agar perbandingan adil, gunakan testset, `top_k`, dan model judge yang sama untuk semua

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -9,8 +10,33 @@ from typing import Any, Literal
 
 Mode = Literal["fixture", "live"]
 DEFAULT_OUTPUT_DIR = Path("src/eval/reports")
+DEFAULT_OCR_CACHE_DIR = Path("data/processed/ocr_cache")
 DEFAULT_CONCURRENCY = 4
-REPORT_DIR_TIME_FORMAT = "%Y%m%d%H%M"
+RAGAS_METRIC_NAMES = ("faithfulness", "context_recall", "factual_correctness")
+ALL_METRIC_NAMES = (*RAGAS_METRIC_NAMES, "passage_recall")
+OUTPUT_FORMAT_NAMES = ("json", "csv", "markdown")
+DEFAULT_OUTPUT_FORMATS = ("json",)
+
+
+def resolve_output_formats(selected: Sequence[str] | None) -> tuple[str, ...]:
+    """Normalize requested report formats, always retaining canonical ``json``."""
+    if not selected:
+        return DEFAULT_OUTPUT_FORMATS
+    resolved: list[str] = ["json"]
+    for raw in selected:
+        if raw == "all":
+            candidates = OUTPUT_FORMAT_NAMES
+        elif raw in OUTPUT_FORMAT_NAMES:
+            candidates = (raw,)
+        else:
+            raise ValueError(
+                f"Unknown output format {raw!r}; "
+                f"choose from {', '.join((*OUTPUT_FORMAT_NAMES, 'all'))}"
+            )
+        for name in candidates:
+            if name not in resolved:
+                resolved.append(name)
+    return tuple(resolved)
 
 
 def is_default_reports_dir(output_dir: Path) -> bool:
@@ -24,17 +50,24 @@ def is_default_reports_dir(output_dir: Path) -> bool:
         return False
 
 
-def resolve_output_dir(output_dir: Path, *, now: datetime | None = None) -> Path:
-    """Append a local ``YYYYMMDDHHMM`` subfolder when targeting the shared reports root."""
+def resolve_output_dir(
+    output_dir: Path,
+    *,
+    dataset_name: str | None = None,
+    strategy: str | None = None,
+) -> Path:
+    """Append ``<dataset_name>`` (and optional ``<strategy>``) under the shared reports root."""
     if not is_default_reports_dir(output_dir):
         return output_dir
-    if now is None:
-        current = datetime.now()
-    elif now.tzinfo is not None:
-        current = now.astimezone()
-    else:
-        current = now
-    return output_dir / f"{current:{REPORT_DIR_TIME_FORMAT}}"
+    target = output_dir
+    raw_dataset = dataset_name.strip() if dataset_name else ""
+    cleaned_dataset = Path(raw_dataset).stem if raw_dataset else ""
+    if cleaned_dataset and cleaned_dataset not in {".", ".."}:
+        target = target / cleaned_dataset
+    cleaned_strategy = strategy.strip() if strategy else ""
+    if cleaned_strategy:
+        target = target / cleaned_strategy
+    return target
 
 
 @dataclass(frozen=True)
@@ -88,6 +121,10 @@ class EvaluationConfig:
     openrouter: OpenRouterSettings | None = None
     resume_from: Path | None = None
     concurrency: int = DEFAULT_CONCURRENCY
+    metrics: tuple[str, ...] | None = None
+    ocr_cache_dir: Path | None = None
+    corpus_path: Path | None = None
+    output_formats: tuple[str, ...] = DEFAULT_OUTPUT_FORMATS
 
 
 @dataclass(frozen=True)

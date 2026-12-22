@@ -203,10 +203,10 @@ can appear as source context. The chunk text and pages must still match.
 - Multi-query variants (up to `RETRIEVAL_MAX_QUERY_VARIANTS`, default 3: original, LLM rewrite, and deterministic synonym/semester expansion) are fused by `chunk_id` using Cross-Query Reciprocal Rank Fusion (`k=60`), retaining at most `RETRIEVAL_CANDIDATE_MULTIPLIER * top_k` fresh Qdrant candidates (default `4 * k`). First-turn queries with no prior conversation context skip the Jev follow-up classifier call.
 - Optional GraphRAG seeds traversal strictly from the fresh Qdrant pool (`GRAPH_RAG_SEED_CHUNKS`) plus query entities, adding up to `GRAPH_RAG_MAX_EXTRA_CHUNKS` candidates hydrated from Qdrant.
 - Eligible previous-turn evidence for a follow-up is revalidated against Qdrant and appended to the unified candidate pool (up to 2 chunks) without evicting fresh Qdrant or GraphRAG candidates.
-- One cross-encoder call ranks the unified pool against the canonical query (OpenRouter provider primary, with automatic Jina AI fallback), keeping candidates with `reranker_score > 0.0` up to `RETRIEVAL_TOP_K` seeds.
+- One cross-encoder call ranks the unified pool against the canonical query (OpenRouter provider primary, with automatic Jina AI fallback), keeping positive candidates with `reranker_score >= max(0.10, 0.25 * top_score)` (with a top-1 fallback when all positive scores are below `0.10`) up to `RETRIEVAL_TOP_K` seeds.
 - Seeds are packed within `RETRIEVAL_CONTEXT_TOKEN_BUDGET` (default 8192) and evaluated by Confidence Scoring first. When zero seeds remain, neighbor expansion is skipped.
 - For non-empty seeds, `expand_neighbors()` fetches each seed's `chunk_index - 1` / `chunk_index + 1` from Qdrant, packs neighbors of retained seeds within the remaining token budget, and orders consecutive chunks from the same document in natural reading order (`prev -> seed -> next`) grouped by best seed rank.
-- Neighbors retain their own text, identity, filename, title, and source pages. They carry `origin="neighbor"` and `neighbor_of=<seed chunk_id>`, inherit their seed's context score, and are not pinned as independent seeds on subsequent turns.
+- Neighbors retain their own text, identity, filename, title, and source pages. They carry `origin="neighbor"` and `neighbor_of=<seed chunk_id>`, inherit their seed's context score for citation ranking, are labeled `(adjacent context - continuation only)` in the generator prompt header, and are not pinned as independent seeds on subsequent turns.
 
 ### Score Fields
 

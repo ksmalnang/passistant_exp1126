@@ -3,12 +3,29 @@
 from __future__ import annotations
 
 import logging
+import math
 import time
 from typing import Any
 
 from src.graph.store import GraphStore
 
 logger = logging.getLogger(__name__)
+
+SPECIFIC_QUERY_ENTITY_TYPES = frozenset(
+    {
+        "Course",
+        "ElectiveGroup",
+        "GraduateLearningOutcome",
+        "AcademicPathway",
+        "Regulation",
+        "Requirement",
+        "Deadline",
+        "Evaluation",
+        "Scholarship",
+        "Organization",
+        "Role",
+    }
+)
 
 MULTI_HOP_MARKERS = (
     " dan ",
@@ -84,35 +101,35 @@ class GraphExpander:
                 seed
                 for seed in seeds
                 if seed.get("source") == "query"
-                and seed.get("entity_type")
-                in {
-                    "Regulation",
-                    "Deadline",
-                    "Course",
-                    "Scholarship",
-                    "Evaluation",
-                    "ElectiveGroup",
-                }
+                and seed.get("entity_type") in SPECIFIC_QUERY_ENTITY_TYPES
             ]
             if query_seeds:
-                chunk_seeds = [seed for seed in seeds if seed.get("source") == "chunk"][:5]
-                seeds = query_seeds + chunk_seeds
+                broad_query_seeds = [
+                    seed
+                    for seed in seeds
+                    if seed.get("source") == "query"
+                    and seed.get("entity_type") not in SPECIFIC_QUERY_ENTITY_TYPES
+                ]
+                chunk_seeds = [seed for seed in seeds if seed.get("source") == "chunk"][:3]
+                traversal_seeds = query_seeds
+                seeds = query_seeds + broad_query_seeds + chunk_seeds
+            else:
+                traversal_seeds = seeds
             expanded = self._store.expand_entities(
-                entity_ids=[seed["entity_id"] for seed in seeds],
+                entity_ids=[seed["entity_id"] for seed in traversal_seeds],
                 allowed_relationships=self._settings.GRAPH_RAG_ALLOWED_RELATIONSHIPS,
                 max_hops=self._settings.GRAPH_RAG_MAX_HOPS,
                 max_entities=self._settings.GRAPH_RAG_MAX_ENTITIES,
                 max_frequency=self._settings.GRAPH_RAG_MAX_ENTITY_FREQUENCY,
             )
-            candidate_ids = sorted(
-                {entity["entity_id"] for entity in seeds}
-                | {entity["entity_id"] for entity in expanded}
-            )
+            weights = self._entity_weights(seeds, expanded, has_specific_query=bool(query_seeds))
+            candidate_ids = sorted(weights)
             extra_limit = self._settings.GRAPH_RAG_MAX_EXTRA_CHUNKS
             extra_chunks = self._store.chunks_for_entities(
                 entity_ids=candidate_ids,
                 exclude_chunk_ids=existing_ids,
                 limit=extra_limit,
+                entity_weights=weights,
             )
         except Exception as exc:
             logger.warning("Graph expansion failed; using vector-only results: %s", exc)
@@ -133,18 +150,53 @@ class GraphExpander:
 
         graph_results: list[dict[str, Any]] = []
         for chunk in extra_chunks:
-            graph_results.append(
-                {
-                    "chunk_id": chunk["chunk_id"],
-                    "origin": "graph",
-                    "graph_entities": chunk.get("entities") or [],
-                    "graph_shared": chunk.get("shared") or 0,
-                }
-            )
+            item: dict[str, Any] = {
+                "chunk_id": chunk["chunk_id"],
+                "origin": "graph",
+                "graph_entities": chunk.get("entities") or [],
+                "graph_shared": chunk.get("shared") or 0,
+            }
+            if chunk.get("graph_score") is not None:
+                item["graph_score"] = round(float(chunk["graph_score"]), 4)
+            graph_results.append(item)
         merged = results + graph_results
         trace["graph_chunk_ids"] = [chunk["chunk_id"] for chunk in graph_results]
         trace["returned"] = len(merged)
         return merged, trace
+
+    @staticmethod
+    def _entity_weights(
+        seeds: list[dict[str, Any]],
+        expanded: list[dict[str, Any]],
+        *,
+        has_specific_query: bool,
+    ) -> dict[str, float]:
+        """Weight candidate entities by IDF specificity, query provenance, and hop distance."""
+        weights: dict[str, float] = {}
+
+        def _idf(entity: dict[str, Any]) -> float:
+            df = max(int(entity.get("df") or 1), 1)
+            return 1.0 / math.log(2.0 + df)
+
+        for entity in seeds:
+            eid = str(entity["entity_id"])
+            if entity.get("source") == "query":
+                mult = 3.0 if entity.get("entity_type") in SPECIFIC_QUERY_ENTITY_TYPES else 1.5
+            else:
+                mult = 0.5 if has_specific_query else 1.0
+            weight = round(mult * _idf(entity), 4)
+            weights[eid] = max(weights.get(eid, 0.0), weight)
+
+        for entity in expanded:
+            eid = str(entity["entity_id"])
+            hop = int(entity.get("hop") or 1)
+            hop_mult = 1.25 if hop <= 1 else 0.6
+            confidence = float(entity.get("confidence") or 1.0)
+            confidence = min(max(confidence, 0.1), 1.0)
+            weight = round(hop_mult * confidence * _idf(entity), 4)
+            weights[eid] = max(weights.get(eid, 0.0), weight)
+
+        return weights
 
 
 def build_graph_expander(settings: Any) -> GraphExpander | None:

@@ -26,15 +26,20 @@ from src.eval.compare import (
     write_comparison,
 )
 from src.eval.dataset import DatasetError, dataset_stats, load_dataset
-from src.eval.evaluate import run_evaluation
+from src.eval.evaluate import resolve_metrics, run_evaluation
 from src.eval.generate import build_dataset, default_responses_path
 from src.eval.models import (
+    ALL_METRIC_NAMES,
     DEFAULT_CONCURRENCY,
+    DEFAULT_OCR_CACHE_DIR,
     DEFAULT_OUTPUT_DIR,
+    OUTPUT_FORMAT_NAMES,
+    RAGAS_METRIC_NAMES,
     EvaluationConfig,
     OpenRouterSettings,
     is_default_reports_dir,
     resolve_output_dir,
+    resolve_output_formats,
 )
 
 logger = logging.getLogger(__name__)
@@ -74,6 +79,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     compare.add_argument("reports", type=Path, nargs="+")
     compare.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
     compare.add_argument("--name", default=None, help="Comparison file stem")
+    _add_format_args(compare)
     compare.set_defaults(handler=_run_compare)
 
     sweep = subparsers.add_parser(
@@ -95,6 +101,36 @@ def _add_shared_run_args(parser: argparse.ArgumentParser) -> None:
         type=int,
         default=DEFAULT_CONCURRENCY,
         help=f"Number of samples to evaluate concurrently (default: {DEFAULT_CONCURRENCY})",
+    )
+    parser.add_argument(
+        "--metrics",
+        nargs="+",
+        choices=(*ALL_METRIC_NAMES, "ragas", "all"),
+        default=None,
+        help="Metrics to run (default: RAGAS metrics + passage_recall when OCR cache exists)",
+    )
+    parser.add_argument(
+        "--ocr-cache",
+        type=Path,
+        default=None,
+        help=f"OCR cache directory for passage_recall (default: {DEFAULT_OCR_CACHE_DIR})",
+    )
+    parser.add_argument(
+        "--corpus",
+        type=Path,
+        default=None,
+        help="Optional corpus.json manifest restricting document IDs loaded for passage_recall",
+    )
+    _add_format_args(parser)
+
+
+def _add_format_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--formats",
+        nargs="+",
+        choices=(*OUTPUT_FORMAT_NAMES, "all"),
+        default=None,
+        help="Output formats to write; json is always written (default: json)",
     )
 
 
@@ -178,19 +214,33 @@ def _run_evaluate(args: argparse.Namespace) -> None:
     if args.concurrency < 1:
         raise SystemExit("--concurrency must be at least 1")
     _apply_env_overrides(args)
+    ocr_cache = args.ocr_cache if args.ocr_cache is not None else DEFAULT_OCR_CACHE_DIR
+    has_ocr_cache = ocr_cache.is_dir()
+    if args.metrics is None:
+        resolved_metrics = resolve_metrics(None, include_passage_recall=has_ocr_cache)
+    else:
+        resolved_metrics = resolve_metrics(args.metrics, include_passage_recall=True)
+    needs_openrouter = args.mode == "live" or any(
+        name in RAGAS_METRIC_NAMES for name in resolved_metrics
+    )
+    openrouter = _openrouter_settings(args) if needs_openrouter else None
+
     output_dir = args.output_dir
     if args.resume is not None and is_default_reports_dir(output_dir):
         output_dir = args.resume.parent
-    output_dir = resolve_output_dir(output_dir)
     config = EvaluationConfig(
         dataset_path=args.dataset,
         mode=args.mode,
         fixture_path=args.fixture,
         output_dir=output_dir,
         run_name=args.run_name,
-        openrouter=_openrouter_settings(args),
+        openrouter=openrouter,
         resume_from=args.resume,
         concurrency=args.concurrency,
+        metrics=resolved_metrics,
+        ocr_cache_dir=ocr_cache if "passage_recall" in resolved_metrics else None,
+        corpus_path=args.corpus,
+        output_formats=resolve_output_formats(args.formats),
     )
     stop_event = threading.Event()
     with _install_interrupt_handler(stop_event):
@@ -233,7 +283,12 @@ def _run_validate(args: argparse.Namespace) -> None:
 
 def _run_compare(args: argparse.Namespace) -> None:
     comparison = build_comparison(load_reports(args.reports))
-    paths = write_comparison(comparison, resolve_output_dir(args.output_dir), args.name)
+    paths = write_comparison(
+        comparison,
+        args.output_dir,
+        args.name,
+        formats=resolve_output_formats(args.formats),
+    )
     print(render_comparison_markdown(comparison))
     print("Comparison artifacts:")
     for kind, path in paths.items():
@@ -243,7 +298,7 @@ def _run_compare(args: argparse.Namespace) -> None:
 def _run_sweep(args: argparse.Namespace) -> None:
     if args.concurrency < 1:
         raise SystemExit("--concurrency must be at least 1")
-    output_dir = resolve_output_dir(args.output_dir)
+    output_dir = resolve_output_dir(args.output_dir, dataset_name=args.dataset.stem)
     output_dir = output_dir if output_dir.is_absolute() else repo_root() / output_dir
     report_paths = sweep_strategies(
         dataset=args.dataset,
@@ -252,7 +307,12 @@ def _run_sweep(args: argparse.Namespace) -> None:
         extra_args=_passthrough_args(args),
     )
     comparison = build_comparison(load_reports(report_paths))
-    paths = write_comparison(comparison, output_dir, args.name)
+    paths = write_comparison(
+        comparison,
+        output_dir,
+        args.name,
+        formats=resolve_output_formats(args.formats),
+    )
     print(render_comparison_markdown(comparison))
     print("Comparison artifacts:")
     for kind, path in paths.items():
@@ -289,7 +349,15 @@ def _openrouter_settings(args: argparse.Namespace) -> OpenRouterSettings:
 
 def _passthrough_args(args: argparse.Namespace) -> list[str]:
     extra: list[str] = []
+    metrics = getattr(args, "metrics", None)
+    if metrics:
+        extra += ["--metrics", *metrics]
+    formats = getattr(args, "formats", None)
+    if formats:
+        extra += ["--formats", *formats]
     for flag, attribute in (
+        ("--ocr-cache", "ocr_cache"),
+        ("--corpus", "corpus"),
         ("--concurrency", "concurrency"),
         ("--min-interval", "min_interval"),
         ("--jitter", "jitter"),

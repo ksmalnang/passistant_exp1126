@@ -36,7 +36,7 @@ def strip_citations(text: str) -> str:
 
 
 def load_fixtures(path: Path) -> dict[str, dict[str, Any]]:
-    """Load pre-computed responses keyed by sample id."""
+    """Load pre-computed responses keyed by sample id from a fixture or report JSON."""
     import json
 
     if not path.exists():
@@ -44,6 +44,18 @@ def load_fixtures(path: Path) -> dict[str, dict[str, Any]]:
     payload = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(payload, dict):
         raise ValueError("Fixture file must be a JSON object mapping sample ids to outputs")
+    if isinstance(payload.get("samples"), list) and "run" in payload:
+        fixtures = {
+            str(sample["id"]): {
+                "response": sample.get("response") or "",
+                "retrieved_contexts": list(sample.get("retrieved_contexts") or []),
+                "retrieved_chunks": list(sample.get("retrieved_chunks") or []),
+            }
+            for sample in payload["samples"]
+            if isinstance(sample, dict) and isinstance(sample.get("id"), str)
+        }
+        logger.info("Loaded fixtures for %d samples from report %s", len(fixtures), path)
+        return fixtures
     logger.info("Loaded fixtures for %d samples from %s", len(payload), path)
     return payload
 
@@ -72,6 +84,7 @@ def apply_fixtures(
                 retrieved_contexts=[
                     str(text) for text in (fixture.get("retrieved_contexts") or [])
                 ],
+                retrieved_chunks=list(fixture.get("retrieved_chunks") or []),
             )
         )
     return results
@@ -84,36 +97,52 @@ class LivePipeline:
         self,
         usage: Usage | None = None,
         on_credits_exhausted: Callable[[str], None] | None = None,
+        *,
+        generate_responses: bool = True,
     ):
         self._usage = usage if usage is not None else Usage()
         self._on_credits_exhausted = on_credits_exhausted
+        self._generate_responses = generate_responses
         self._retrieval_node: Any = None
         self._citation_builder: Any = None
         self._response_service: Any = None
 
-    def initialize(self) -> None:
-        """Initialise retrieval and response services once per run."""
-        if self._response_service is not None:
+    def initialize(self, *, generate_responses: bool | None = None) -> None:
+        """Initialise retrieval and (optionally) response services once per run."""
+        should_generate = (
+            self._generate_responses if generate_responses is None else generate_responses
+        )
+        if self._retrieval_node is not None and (
+            not should_generate or self._response_service is not None
+        ):
             return
-        self._initialize()
+        self._initialize(generate_responses=should_generate)
 
     async def run(self, samples: list[DatasetSample]) -> list[SampleResult]:
-        self.initialize()
+        self.initialize(generate_responses=True)
         progress = Progress(len(samples), "pipeline")
         results: list[SampleResult] = []
         for sample in samples:
             try:
-                results.append(await self.run_one(sample))
+                results.append(await self.run_one(sample, generate_responses=True))
             finally:
                 progress.advance(sample.id)
         return results
 
-    async def run_one(self, sample: DatasetSample) -> SampleResult:
-        """Run retrieval and response generation for a single sample."""
-        self.initialize()
+    async def run_one(
+        self,
+        sample: DatasetSample,
+        *,
+        generate_responses: bool | None = None,
+    ) -> SampleResult:
+        """Run retrieval and optionally response generation for a single sample."""
+        should_generate = (
+            self._generate_responses if generate_responses is None else generate_responses
+        )
+        self.initialize(generate_responses=should_generate)
         started_at = time.perf_counter()
         try:
-            return await self._run_sample(sample)
+            return await self._run_sample(sample, generate_responses=should_generate)
         except Exception as exc:
             if self._on_credits_exhausted is not None and is_insufficient_credits_error(exc):
                 self._on_credits_exhausted(str(exc))
@@ -130,54 +159,65 @@ class LivePipeline:
                 failures={"pipeline": str(exc)},
             )
 
-    def _initialize(self) -> None:
+    def _initialize(self, *, generate_responses: bool = True) -> None:
         from src.clients.llm import get_response_llm, get_rewrite_llm
         from src.services.response_generation import CitationBuilder, ResponseGenerationService
         from src.utils.nodes.retrieval import RetrievalNode
         from src.utils.vector_store import VectorStoreTools
 
-        llm = get_response_llm()
-        if llm is None:
-            raise RuntimeError(
-                "Live evaluation needs a response LLM. Set OPENAI_API_KEY (the OpenRouter key) "
-                "so the pipeline generates real answers instead of its fallback text."
-            )
-        # Evaluation aggregates the final text; a stalled stream must not hang the run.
-        llm.streaming = False
-        retriever = VectorStoreTools()
-        rewrite_llm = get_rewrite_llm()
-        self._retrieval_node = RetrievalNode(
-            retriever=retriever,
-            llm_provider=(
-                (
-                    lambda: UsageTrackingChatModel(
-                        rewrite_llm,
-                        self._usage,
-                        on_credits_exhausted=self._on_credits_exhausted,
-                    )
+        llm = None
+        if generate_responses:
+            llm = get_response_llm()
+            if llm is None:
+                raise RuntimeError(
+                    "Live evaluation needs a response LLM. Set OPENAI_API_KEY (the OpenRouter key) "
+                    "so the pipeline generates real answers instead of its fallback text."
                 )
-                if rewrite_llm is not None
-                else (lambda: None)
-            ),
-        )
-        self._citation_builder = CitationBuilder(limit=self._retrieval_node.top_k)
-        provider = lambda: UsageTrackingChatModel(  # noqa: E731
-            llm,
-            self._usage,
-            on_credits_exhausted=self._on_credits_exhausted,
-        )
-        self._response_service = ResponseGenerationService(
-            citation_builder=self._citation_builder,
-            llm_provider=provider,
-        )
-        logger.info(
-            "Live pipeline ready: strategy=%s, top_k=%d, graph=%s",
-            retriever.retrieval_strategy,
-            self._retrieval_node.top_k,
-            self._retrieval_node.graph_expander is not None,
-        )
+            # Evaluation aggregates the final text; a stalled stream must not hang the run.
+            llm.streaming = False
 
-    async def _run_sample(self, sample: DatasetSample) -> SampleResult:
+        if self._retrieval_node is None:
+            retriever = VectorStoreTools()
+            rewrite_llm = get_rewrite_llm()
+            self._retrieval_node = RetrievalNode(
+                retriever=retriever,
+                llm_provider=(
+                    (
+                        lambda: UsageTrackingChatModel(
+                            rewrite_llm,
+                            self._usage,
+                            on_credits_exhausted=self._on_credits_exhausted,
+                        )
+                    )
+                    if rewrite_llm is not None
+                    else (lambda: None)
+                ),
+            )
+            self._citation_builder = CitationBuilder(limit=self._retrieval_node.top_k)
+            logger.info(
+                "Live pipeline ready: strategy=%s, top_k=%d, graph=%s",
+                retriever.retrieval_strategy,
+                self._retrieval_node.top_k,
+                self._retrieval_node.graph_expander is not None,
+            )
+
+        if generate_responses and self._response_service is None:
+            provider = lambda: UsageTrackingChatModel(  # noqa: E731
+                llm,
+                self._usage,
+                on_credits_exhausted=self._on_credits_exhausted,
+            )
+            self._response_service = ResponseGenerationService(
+                citation_builder=self._citation_builder,
+                llm_provider=provider,
+            )
+
+    async def _run_sample(
+        self,
+        sample: DatasetSample,
+        *,
+        generate_responses: bool = True,
+    ) -> SampleResult:
         from langchain_core.messages import HumanMessage
 
         from src.graphs.workflow import build_fallback_response
@@ -190,7 +230,6 @@ class LivePipeline:
             current_intent="query_document",
         )
         state = state.model_copy(update=await self._retrieval_node.run(state))
-        chunk_records = [_chunk_record(chunk) for chunk in state.retrieved_chunks]
         if state.error:
             if self._on_credits_exhausted is not None and is_insufficient_credits_text(state.error):
                 self._on_credits_exhausted(state.error)
@@ -198,21 +237,48 @@ class LivePipeline:
                 sample=sample,
                 response="",
                 retrieved_contexts=[],
-                retrieved_chunks=chunk_records,
+                retrieved_chunks=[_chunk_record(chunk) for chunk in state.retrieved_chunks],
                 failures={"pipeline": state.error},
             )
 
         if not state.retrieved_chunks:
-            fallback = build_fallback_response(state)
+            fallback_text = (
+                build_fallback_response(state).get("draft_response") or ""
+                if generate_responses
+                else ""
+            )
             return SampleResult(
                 sample=sample,
-                response=fallback.get("draft_response") or "",
+                response=fallback_text,
                 retrieved_contexts=[],
                 retrieved_chunks=[],
             )
 
         cited_chunks = self._citation_builder.with_citation_ids(state.retrieved_chunks)
+        cited_keys = {id(chunk) for chunk in cited_chunks}
+        # with_citation_ids shallow-copies chunks, so match by chunk_id/index to flag in_context.
+        cited_ids = {
+            chunk.get("chunk_id") for chunk in cited_chunks if chunk.get("chunk_id") is not None
+        }
+        chunk_records = [
+            _chunk_record(
+                chunk,
+                in_context=(
+                    id(chunk) in cited_keys
+                    or (chunk.get("chunk_id") is not None and chunk.get("chunk_id") in cited_ids)
+                ),
+            )
+            for chunk in state.retrieved_chunks
+        ]
         contexts = [text for chunk in cited_chunks if (text := str(chunk.get("text") or ""))]
+        if not generate_responses:
+            return SampleResult(
+                sample=sample,
+                response="",
+                retrieved_contexts=contexts,
+                retrieved_chunks=chunk_records,
+            )
+
         response = await self._response_service.agenerate(state)
         if response.get("error"):
             error_text = str(response["error"])
@@ -233,12 +299,15 @@ class LivePipeline:
         )
 
 
-def _chunk_record(chunk: dict[str, Any]) -> dict[str, Any]:
+def _chunk_record(chunk: dict[str, Any], *, in_context: bool = False) -> dict[str, Any]:
     locations = chunk.get("source_locations") or [{}]
-    return {
+    record: dict[str, Any] = {
         "chunk_id": chunk.get("chunk_id"),
+        "document_id": chunk.get("document_id"),
         "filename": chunk.get("filename"),
         "page": locations[0].get("page"),
+        "start_char": chunk.get("start_char"),
+        "end_char": chunk.get("end_char"),
         "score": chunk.get("score"),
         "reranker_score": chunk.get("reranker_score"),
         "vector_score": chunk.get("vector_score"),
@@ -246,3 +315,6 @@ def _chunk_record(chunk: dict[str, Any]) -> dict[str, Any]:
         "origin": chunk.get("origin", "vector"),
         "graph_entities": chunk.get("graph_entities", []),
     }
+    if in_context:
+        record["in_context"] = True
+    return record

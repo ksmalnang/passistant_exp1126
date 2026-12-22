@@ -173,3 +173,144 @@ def test_store_seed_entities_matches_aliases_with_word_boundaries() -> None:
     )
     assert [item["entity_id"] for item in matched_three] == ["elective_group:pilihan_3"]
 
+
+def test_store_seed_entities_suppresses_subspan_and_allows_three_char_acronyms() -> None:
+    from unittest.mock import MagicMock
+
+    from src.graph.store import GraphStore
+
+    rows = [
+        {
+            "entity_id": "course:IF21P4701",
+            "name": "Proyek Data Science",
+            "entity_type": "Course",
+            "normalized_name": "proyek data science",
+            "aliases": ["IF21P4701", "Proyek Data Science"],
+            "df": 4,
+        },
+        {
+            "entity_id": "course:IF21P3702",
+            "name": "Data Science",
+            "entity_type": "Course",
+            "normalized_name": "data science",
+            "aliases": ["IF21P3702", "Data Science"],
+            "df": 4,
+        },
+        {
+            "entity_id": "program:pwk",
+            "name": "Perencanaan Wilayah dan Kota",
+            "entity_type": "Program",
+            "normalized_name": "perencanaan wilayah dan kota",
+            "aliases": ["PWK"],
+            "df": 5,
+        },
+        {
+            "entity_id": "regulation:dan",
+            "name": "dan",
+            "entity_type": "Regulation",
+            "normalized_name": "dan",
+            "aliases": [],
+            "df": 1,
+        },
+    ]
+    session = MagicMock()
+    session.__enter__.return_value = session
+    session.run.return_value = rows
+    driver = MagicMock()
+    driver.session.return_value = session
+
+    store = object.__new__(GraphStore)
+    store._driver = driver
+    store.database = "neo4j"
+    store.timeout_seconds = 5.0
+
+    matched = store.seed_entities(
+        seed_chunk_ids=[],
+        query="Proyek Data Science dan PWK",
+        max_entities=10,
+        max_frequency=40,
+    )
+    assert [item["entity_id"] for item in matched] == ["course:IF21P4701", "program:pwk"]
+
+    both = store.seed_entities(
+        seed_chunk_ids=[],
+        query="Bandingkan Data Science dan Proyek Data Science",
+        max_entities=10,
+        max_frequency=40,
+    )
+    assert {item["entity_id"] for item in both} == {"course:IF21P4701", "course:IF21P3702"}
+
+
+def test_expansion_weights_query_entities_higher_and_traverses_specific_query_seeds() -> None:
+    recorded: dict[str, object] = {}
+
+    class WeightedStore(_Store):
+        def seed_entities(self, **kwargs):
+            return [
+                {
+                    "entity_id": "course:IF21P4701",
+                    "name": "Proyek Data Science",
+                    "entity_type": "Course",
+                    "df": 2,
+                    "source": "query",
+                },
+                {
+                    "entity_id": "semester:7",
+                    "name": "Semester 7",
+                    "entity_type": "Semester",
+                    "df": 25,
+                    "source": "query",
+                },
+                {
+                    "entity_id": "course:unrelated",
+                    "name": "Unrelated Course",
+                    "entity_type": "Course",
+                    "df": 3,
+                    "source": "chunk",
+                },
+            ]
+
+        def expand_entities(self, **kwargs):
+            recorded["traversal_ids"] = kwargs["entity_ids"]
+            return [
+                {
+                    "entity_id": "elective_group:pilihan_4",
+                    "name": "Pilihan 4",
+                    "entity_type": "ElectiveGroup",
+                    "df": 10,
+                    "rel": "PART_OF",
+                    "hop": 1,
+                    "confidence": 1.0,
+                }
+            ]
+
+        def chunks_for_entities(self, **kwargs):
+            recorded["weights"] = kwargs["entity_weights"]
+            return [
+                {
+                    "chunk_id": "kb:chunk:9",
+                    "filename": "kurikulum.pdf",
+                    "page": 82,
+                    "document_id": "kb",
+                    "shared": 2,
+                    "graph_score": 2.665,
+                    "entities": ["Proyek Data Science", "Pilihan 4"],
+                }
+            ]
+
+    expander = GraphExpander(WeightedStore(), _settings(GRAPH_RAG_MAX_EXTRA_CHUNKS=2))
+    results, trace = expander.expand(
+        "Proyek Data Science semester 7",
+        [{"chunk_id": "kb:chunk:1", "score": 0.9}],
+        top_k=5,
+    )
+
+    assert trace["used"] is True
+    assert recorded["traversal_ids"] == ["course:IF21P4701"]
+    weights = recorded["weights"]
+    assert isinstance(weights, dict)
+    assert weights["course:IF21P4701"] > weights["elective_group:pilihan_4"]
+    assert weights["course:IF21P4701"] > weights["course:unrelated"]
+    assert weights["elective_group:pilihan_4"] > weights["course:unrelated"]
+    assert results[-1]["graph_score"] == 2.665
+    assert "score" not in results[-1]

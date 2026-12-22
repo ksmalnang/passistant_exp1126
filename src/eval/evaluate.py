@@ -8,6 +8,7 @@ import math
 import threading
 import time
 import warnings
+from collections.abc import Collection, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -23,6 +24,9 @@ from src.eval.checkpoint import (
 )
 from src.eval.dataset import load_dataset
 from src.eval.models import (
+    ALL_METRIC_NAMES,
+    DEFAULT_OCR_CACHE_DIR,
+    RAGAS_METRIC_NAMES,
     DatasetSample,
     EvaluationConfig,
     OpenRouterSettings,
@@ -42,6 +46,7 @@ from src.eval.openrouter import (
 from src.eval.pipeline import LivePipeline, apply_fixtures, load_fixtures, strip_citations
 from src.eval.progress import Progress
 from src.eval.reporting import build_report, write_report
+from src.eval.retrieval_recall import load_ocr_sources, score_passage_recall
 
 logger = logging.getLogger(__name__)
 
@@ -73,14 +78,36 @@ async def run_evaluation(
     started_at = datetime.now(UTC)
     started = time.perf_counter()
 
+    from src.config import get_settings
+
+    settings = get_settings()
     samples = load_dataset(config.dataset_path)
+    selected_metrics = resolve_metrics(
+        config.metrics,
+        include_passage_recall=config.ocr_cache_dir is not None,
+    )
+    ragas_metric_names = {name for name in selected_metrics if name in RAGAS_METRIC_NAMES}
+    needs_ragas = bool(ragas_metric_names)
+    wants_passage_recall = "passage_recall" in selected_metrics
+    ocr_sources = (
+        load_ocr_sources(
+            config.ocr_cache_dir or DEFAULT_OCR_CACHE_DIR, corpus_path=config.corpus_path
+        )
+        if wants_passage_recall
+        else {}
+    )
+
     resolved_name = _resolve_run_name(config, started_at)
     resolved_output_dir = (
         config.resume_from.parent
         if config.resume_from is not None and is_default_reports_dir(config.output_dir)
         else config.output_dir
     )
-    resolved_output_dir = resolve_output_dir(resolved_output_dir, now=started_at)
+    resolved_output_dir = resolve_output_dir(
+        resolved_output_dir,
+        dataset_name=config.dataset_path.stem,
+        strategy=settings.RETRIEVAL_STRATEGY,
+    )
     resolved_config = replace(config, output_dir=resolved_output_dir, run_name=resolved_name)
     checkpoint_path = checkpoint_path_for(resolved_config.output_dir, resolved_name)
 
@@ -100,9 +127,6 @@ async def run_evaluation(
             config.resume_from,
         )
 
-    from src.config import get_settings
-
-    settings = get_settings()
     if config.mode == "live":
         collection, points, manifest = _index_info(settings, require_nonempty=True)
     else:
@@ -113,24 +137,42 @@ async def run_evaluation(
         fixtures = load_fixtures(config.fixture_path) if config.fixture_path else {}
         fixture_results = {result.sample.id: result for result in apply_fixtures(samples, fixtures)}
 
-    client = OpenRouterClient(
-        config.openrouter or default_openrouter_settings(),
-        usage,
-        stop_event=stop_event,
+    client: OpenRouterClient | None = None
+    judge: OpenRouterRagasLLM | None = None
+    embeddings: OpenRouterEmbeddings | None = None
+    if needs_ragas or config.mode == "live":
+        client = OpenRouterClient(
+            config.openrouter or default_openrouter_settings(),
+            usage,
+            stop_event=stop_event,
+        )
+    judge_model = (
+        (settings.RAGAS_LLM_MODEL or settings.LLM_MODEL) if needs_ragas else "none (deterministic)"
     )
-    judge_model = settings.RAGAS_LLM_MODEL or settings.LLM_MODEL
-    embedding_model = settings.RAGAS_EMBEDDING_MODEL or settings.EMBEDDING_MODEL
-    judge = OpenRouterRagasLLM(client, judge_model, extra_body=ragas_extra_body("llm"))
-    embeddings = OpenRouterEmbeddings(
-        client, embedding_model, extra_body=ragas_extra_body("embedding")
+    embedding_model = (
+        (settings.RAGAS_EMBEDDING_MODEL or settings.EMBEDDING_MODEL)
+        if (needs_ragas or config.mode == "live")
+        else "none"
     )
+    if needs_ragas and client is not None:
+        judge = OpenRouterRagasLLM(client, judge_model, extra_body=ragas_extra_body("llm"))
+        embeddings = OpenRouterEmbeddings(
+            client, embedding_model, extra_body=ragas_extra_body("embedding")
+        )
 
+    needs_live_pipeline = config.mode == "live" and any(
+        sample.id not in resumed_records for sample in samples
+    )
     live_pipeline = (
-        LivePipeline(usage=usage, on_credits_exhausted=client.mark_credits_exhausted)
-        if config.mode == "live"
+        LivePipeline(
+            usage=usage,
+            on_credits_exhausted=client.mark_credits_exhausted if client is not None else None,
+            **({} if needs_ragas else {"generate_responses": False}),
+        )
+        if needs_live_pipeline
         else None
     )
-    if live_pipeline is not None and any(sample.id not in resumed_records for sample in samples):
+    if live_pipeline is not None:
         live_pipeline.initialize()
 
     completed_by_id: dict[str, SampleResult] = {}
@@ -147,15 +189,16 @@ async def run_evaluation(
     worker_count = min(config.concurrency, len(pending))
     if worker_count:
         logger.info(
-            "Evaluating %d sample(s) with concurrency=%d",
+            "Evaluating %d sample(s) with concurrency=%d metrics=%s",
             len(pending),
             worker_count,
+            ",".join(selected_metrics),
         )
     pending_iter = iter(pending)
 
     async def _worker() -> None:
         for sample in pending_iter:
-            if client.credits_exhausted is not None:
+            if client is not None and client.credits_exhausted is not None:
                 return
             if stop_event is not None and stop_event.is_set():
                 return
@@ -165,8 +208,9 @@ async def run_evaluation(
                 result = result_from_checkpoint(sample, cached)
             elif live_pipeline is not None:
                 result = await live_pipeline.run_one(sample)
-                if client.credits_exhausted is not None or is_insufficient_credits_text(
-                    result.failures.get("pipeline", "")
+                if client is not None and (
+                    client.credits_exhausted is not None
+                    or is_insufficient_credits_text(result.failures.get("pipeline", ""))
                 ):
                     reason = client.credits_exhausted or result.failures["pipeline"]
                     client.mark_credits_exhausted(reason)
@@ -180,24 +224,51 @@ async def run_evaluation(
 
             # Fresh metric objects per sample prevent RAGAS's finally-block from clearing
             # metric.llm while another concurrent evaluation is still in flight.
-            sample_metrics = _applicable_metrics(sample, build_metrics())
+            sample_metrics = (
+                _applicable_metrics(sample, build_metrics(ragas_metric_names))
+                if needs_ragas
+                else []
+            )
+            if cached is not None and "pipeline" not in result.failures:
+                sample_metrics = [
+                    metric
+                    for metric in sample_metrics
+                    if _metric_column_name(metric) not in result.scores
+                ]
             if "pipeline" in result.failures:
                 for metric in sample_metrics:
                     result.failures[_metric_column_name(metric)] = "Skipped due to pipeline failure"
+                if wants_passage_recall:
+                    result.failures["passage_recall"] = "Skipped due to pipeline failure"
                 append_checkpoint(checkpoint_path, result, scored=True, usage=usage.as_dict())
                 completed_by_id[sample.id] = result
                 progress.advance(sample.id)
                 continue
 
-            await _score_sample(result, sample_metrics, judge, embeddings)
-            if client.credits_exhausted is not None:
-                logger.error(
-                    "Stopping evaluation: OpenRouter credits exhausted (%s)",
-                    client.credits_exhausted,
+            if wants_passage_recall and (cached is None or "passage_recall" not in result.scores):
+                pr_score, pr_failure = score_passage_recall(
+                    sample,
+                    result.retrieved_contexts,
+                    result.retrieved_chunks,
+                    ocr_sources,
                 )
-                return
-            if client.interrupted:
-                return
+                if pr_failure is not None:
+                    result.failures["passage_recall"] = pr_failure
+                elif pr_score is not None:
+                    result.failures.pop("passage_recall", None)
+                    result.scores["passage_recall"] = pr_score
+
+            if sample_metrics:
+                assert judge is not None and embeddings is not None
+                await _score_sample(result, sample_metrics, judge, embeddings)
+                if client is not None and client.credits_exhausted is not None:
+                    logger.error(
+                        "Stopping evaluation: OpenRouter credits exhausted (%s)",
+                        client.credits_exhausted,
+                    )
+                    return
+                if client is not None and client.interrupted:
+                    return
 
             append_checkpoint(checkpoint_path, result, scored=True, usage=usage.as_dict())
             completed_by_id[sample.id] = result
@@ -210,7 +281,7 @@ async def run_evaluation(
         await asyncio.gather(*(_worker() for _ in range(worker_count)))
 
     completed = [completed_by_id[sample.id] for sample in samples if sample.id in completed_by_id]
-    if client.credits_exhausted is not None:
+    if client is not None and client.credits_exhausted is not None:
         status, stop_reason = "insufficient_credits", client.credits_exhausted
     elif stop_event is not None and stop_event.is_set() and len(completed) < len(samples):
         status, stop_reason = "interrupted", "Interrupted by user"
@@ -229,7 +300,7 @@ async def run_evaluation(
         top_k=settings.RETRIEVAL_TOP_K,
         judge_model=judge_model,
         embedding_model=embedding_model,
-        pipeline_model=settings.LLM_MODEL,
+        pipeline_model=settings.LLM_MODEL if (config.mode == "live" and needs_ragas) else "none",
         started_at=started_at,
         duration_seconds=time.perf_counter() - started,
         collection=collection,
@@ -256,8 +327,35 @@ def default_openrouter_settings() -> OpenRouterSettings:
     return OpenRouterSettings(api_key=api_key, base_url=settings.OPENAI_BASE_URL)
 
 
-def build_metrics() -> list[Any]:
-    """Return the three RAGAS metrics whose fields the testset provides."""
+def resolve_metrics(
+    selected: Sequence[str] | None,
+    *,
+    include_passage_recall: bool,
+) -> tuple[str, ...]:
+    """Expand metric selectors (`ragas`, `all`, or individual names) into canonical names."""
+    if not selected:
+        return ALL_METRIC_NAMES if include_passage_recall else RAGAS_METRIC_NAMES
+
+    resolved: list[str] = []
+    for raw in selected:
+        if raw == "all":
+            candidates = ALL_METRIC_NAMES
+        elif raw == "ragas":
+            candidates = RAGAS_METRIC_NAMES
+        elif raw in ALL_METRIC_NAMES:
+            candidates = (raw,)
+        else:
+            raise ValueError(
+                f"Unknown metric {raw!r}; choose from {', '.join((*ALL_METRIC_NAMES, 'ragas', 'all'))}"
+            )
+        for name in candidates:
+            if name not in resolved:
+                resolved.append(name)
+    return tuple(resolved)
+
+
+def build_metrics(names: Collection[str] | None = None) -> list[Any]:
+    """Return requested RAGAS metrics whose fields the testset provides."""
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", DeprecationWarning)
         from ragas.metrics import (  # type: ignore[import-untyped]
@@ -266,11 +364,14 @@ def build_metrics() -> list[Any]:
             Faithfulness,
         )
 
-    return [
-        Faithfulness(max_retries=3),
-        ContextRecall(max_retries=3),
-        FactualCorrectness(mode="f1", atomicity="low", coverage="high"),
-    ]
+    all_metrics = (
+        ("faithfulness", Faithfulness(max_retries=3)),
+        ("context_recall", ContextRecall(max_retries=3)),
+        ("factual_correctness", FactualCorrectness(mode="f1", atomicity="low", coverage="high")),
+    )
+    if names is None:
+        return [metric for _, metric in all_metrics]
+    return [metric for name, metric in all_metrics if name in names]
 
 
 def _applicable_metrics(sample: DatasetSample, metrics: list[Any]) -> list[Any]:
@@ -383,6 +484,7 @@ def _apply_scores(results: list[SampleResult], frame: Any) -> list[str]:
             if score is None:
                 result.failures[column] = "RAGAS returned no score"
             else:
+                result.failures.pop(column, None)
                 result.scores[column] = round(score, 4)
     return metric_columns
 

@@ -323,3 +323,54 @@ async def test_unit_reranker_and_context_include_section_breadcrumb_when_present
     assert context_lines[1].startswith("[1] a.pdf")
     assert ":: BAB IV > 4.2 Kurikulum > Pilihan 2 (" in context_lines[1]
 
+
+async def test_unit_reranker_prunes_tail_below_floor_and_relative_cutoff_with_top_one_fallback(
+    store: VectorStoreTools,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reranker = Mock()
+    monkeypatch.setattr("src.utils.vector_store.tools.get_reranker", lambda: reranker)
+    candidates = [{"chunk_id": f"a:chunk:{i}", "text": f"doc {i}", "score": 0.5} for i in range(5)]
+
+    reranker.rerank.return_value = [0.90, 0.30, 0.18, 0.05, -0.20]
+    ranked = await store.rank_candidates("aturan", candidates)
+    assert [chunk["chunk_id"] for chunk in ranked] == ["a:chunk:0", "a:chunk:1"]
+
+    reranker.rerank.return_value = [0.06, 0.02, -0.10]
+    low_positive = await store.rank_candidates("aturan", candidates[:3])
+    assert [chunk["chunk_id"] for chunk in low_positive] == ["a:chunk:0"]
+
+    reranker.rerank.return_value = [-0.10, 0.0]
+    assert await store.rank_candidates("aturan", candidates[:2]) == []
+
+
+def test_unit_context_builder_marks_neighbor_excerpts_as_adjacent_continuation() -> None:
+    from src.services.response_generation import CitationBuilder, ResponseContextBuilder
+
+    chunks = [
+        {
+            "chunk_id": "a:chunk:0",
+            "document_id": "a",
+            "chunk_index": 0,
+            "filename": "a.pdf",
+            "text": "Neighbor before",
+            "origin": "neighbor",
+            "neighbor_of": "a:chunk:1",
+            "score": 0.88,
+            "final_score": 0.88,
+        },
+        {
+            "chunk_id": "a:chunk:1",
+            "document_id": "a",
+            "chunk_index": 1,
+            "filename": "a.pdf",
+            "text": "Primary seed",
+            "score": 0.88,
+            "final_score": 0.88,
+        },
+    ]
+    cited = CitationBuilder(limit=1).with_citation_ids(chunks)
+    lines = ResponseContextBuilder(top_k=1)._build_retrieval_context(cited)
+
+    assert "[1] a.pdf (adjacent context - continuation only)" in lines[1]
+    assert "[2] a.pdf (score: 0.88)" in lines[2]
