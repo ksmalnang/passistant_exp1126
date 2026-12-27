@@ -7,6 +7,7 @@ from telegram import Bot, Message, Update
 from telegram.constants import ChatAction
 
 from src.guardrails.input_guard import InputGuard
+from src.guardrails.refusal import generate_refusal
 from src.telegram_bot.formatting import format_telegram_response, split_telegram_messages
 
 if TYPE_CHECKING:
@@ -75,14 +76,34 @@ class TelegramBotAdapter:
             return
 
         prompt = text
-        verdict = _guard.validate(prompt)
-        if not verdict.safe:
+        history = (
+            await self._chat_service.get_recent_history(thread_id)
+            if hasattr(self._chat_service, "get_recent_history")
+            else None
+        )
+        verdict = await _guard.avalidate(prompt, history=history, session_id=thread_id)
+        if verdict.action == "reject":
             await self._send_text(chat_id, REJECTED_MESSAGE)
             return
         prompt = verdict.sanitized or prompt.strip()
+        if verdict.action == "refuse":
+            await self._bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
+            refusal = await generate_refusal(verdict.reason or "out_of_scope", prompt)
+            await self._send_reply(chat_id, refusal)
+            return
 
         await self._bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
-        response = await self._chat_service.handle_chat_message(message=prompt, thread_id=thread_id)
+        if verdict.intent is not None:
+            response = await self._chat_service.handle_chat_message(
+                message=prompt,
+                thread_id=thread_id,
+                intent=verdict.intent,
+            )
+        else:
+            response = await self._chat_service.handle_chat_message(
+                message=prompt,
+                thread_id=thread_id,
+            )
 
         await self._send_reply(chat_id, response.response)
         logger.info(

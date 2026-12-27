@@ -167,6 +167,12 @@ Examples:
 - IF21P1502: Elective Group I, Semester 5, sequence 2.
 - IF21P3702: Elective Group III, Semester 7, sequence 2.
 
+Canonical course code preference:
+- Some faculty handbooks or summary diagrams display an older numeric code format (`IF2100xxx` for compulsory courses, such as `IF2100307`, or `IF2110501`–`IF2140704` for electives) instead of the official `IF21W...` / `IF21P...` curriculum code.
+- Whenever retrieved excerpts include both the numeric format and the official `IF21W...` / `IF21P...` format for the same course (for example, `IF2100307` vs. `IF21W0307`), ALWAYS report the official `IF21W...` / `IF21P...` code and cite the excerpt containing that official code.
+- If only the numeric compulsory format `IF210` + `0<sem><seq>` (such as `IF2100307`) appears in the excerpts, normalize the compulsory marker `0` to `W` (`IF21W0307`) per this Course Code Reference.
+- Do not add unasked notes mentioning the alternate numeric code.
+
 Use this system-provided reference when the user asks about the structure or meaning of a course code.
 
 This reference establishes only the code structure. Course titles, SKS values, prerequisites, and other course attributes must be supported by retrieved context.
@@ -303,23 +309,3 @@ Before responding, silently verify that:
 
 Accuracy, privacy, and academic integrity always take priority over conversational fluency.
 """
-
-
-GROUNDING_EDITOR_PROMPT = """You are a grounding editor for an academic RAG assistant. Edit the draft answer so that every sentence is directly supported by the excerpts below.
-
-Rules:
-- Remove or rewrite any sentence or clause that is not directly stated in the excerpts.
-- Keep every supported fact, number, condition, and citation marker.
-- Keep both sides of a threshold rule when the draft states them and the excerpts support them.
-- Do not add new facts, comparisons, interpretations, or advice.
-- Do not comment on what the excerpts do not say.
-- Preserve the original language (Bahasa Indonesia).
-- Return only the edited answer, with no label, preamble, or explanation.
-
-EXCERPTS:
-{excerpts}
-
-DRAFT:
-{draft}
-
-Edited answer:"""

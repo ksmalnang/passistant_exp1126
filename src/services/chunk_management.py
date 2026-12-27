@@ -341,7 +341,6 @@ class ChunkManagementService:
                 [],
             )
 
-        self._cache.delete_prefix(f"doc:{document_id}:")
         return _record_from_payload(payload)
 
     async def update_chunk(
@@ -435,7 +434,6 @@ class ChunkManagementService:
                     duplicate_ids,
                 )
 
-        self._cache.delete_prefix(f"doc:{document_id}:")
         return _record_from_payload(new_payload)
 
     def delete_chunk(self, document_id: str, chunk_id: str) -> ChunkDeleteResult:
@@ -464,7 +462,6 @@ class ChunkManagementService:
                     invalidate_search_cache(self._cache)
                 self._sync_delete_graph(document_id, chunk_id, remaining=remaining)
 
-        self._cache.delete_prefix(f"doc:{document_id}:")
         return ChunkDeleteResult(
             document_id=document_id,
             chunk_id=chunk_id,

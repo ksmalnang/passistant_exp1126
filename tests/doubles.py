@@ -77,17 +77,72 @@ class FakeLLMProvider:
 class FakeDecisionClient:
     """Decision client double recording questions and returning scripted answers."""
 
-    def __init__(self, choice: str = "general_chat", confidence: float = 0.9) -> None:
+    def __init__(
+        self,
+        choice: str = "general_chat",
+        confidence: float = 0.9,
+        *,
+        noul: float = 0.0,
+        noul_by_question: dict[str, float] | None = None,
+        error: Exception | None = None,
+    ) -> None:
         self.choice = choice
         self.confidence = confidence
+        self.noul = noul
+        self.noul_by_question = dict(noul_by_question or {})
+        self.error = error
         self.calls = 0
         self.states: list[Any] = []
+        self.questions: list[dict[str, Any]] = []
+
+    async def ask(
+        self,
+        questions: dict[str, Any],
+        state: Any,
+        *,
+        model: str | None = None,
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
+        from src.clients.decision import ChoiceAnswer, NoulAnswer
+
+        del model, session_id
+        self.calls += 1
+        self.states.append(state)
+        self.questions.append(questions)
+        if self.error is not None:
+            raise self.error
+
+        answers: dict[str, Any] = {}
+        for name, question in questions.items():
+            qtype = getattr(question, "type", "noul")
+            if qtype == "choice":
+                answers[name] = ChoiceAnswer(
+                    choice=self.choice,
+                    confidence=self.confidence,
+                    probabilities={self.choice: self.confidence},
+                )
+            else:
+                answers[name] = NoulAnswer(noul=self.noul_by_question.get(name, self.noul))
+        return answers
+
+    async def ask_noul(self, state: Any, *args: Any, **kwargs: Any) -> Any:
+        from src.clients.decision import NoulAnswer
+
+        del args, kwargs
+        self.calls += 1
+        self.states.append(state)
+        if self.error is not None:
+            raise self.error
+        return NoulAnswer(noul=self.noul)
 
     async def ask_choice(self, *args: Any, **kwargs: Any) -> Any:
         from src.clients.decision import ChoiceAnswer
 
+        del args
         self.calls += 1
         self.states.append(kwargs.get("state"))
+        if self.error is not None:
+            raise self.error
         return ChoiceAnswer(
             choice=self.choice,
             confidence=self.confidence,

@@ -126,7 +126,6 @@ async def test_delete_removes_chunks_cache_and_raw_file(
     assert delete_backend.cache.exists("doc-1") is False
     assert raw_file.exists() is False
     assert "search:" in delete_backend.recording.prefixes
-    assert "doc:doc-1:" in delete_backend.recording.prefixes
 
 
 @pytest.mark.parametrize("with_ocr_cache", [True, False])

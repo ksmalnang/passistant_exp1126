@@ -7,19 +7,16 @@ agent double decides what the run emits.
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
-from langchain_core.language_models.fake_chat_models import FakeListChatModel
 
 from src.agent import PASsistantAgent
 from src.graphs.workflow import WorkflowNodes, compile_app
 from src.services.contracts import AgentStreamUpdate
 from src.services.intent import IntentClassifier
-from src.services.response_generation import GroundedAnswerEditor, ResponseGenerationService
-from src.utils.nodes import ErrorHandlerNode, ResponseNode, RetrievalNode, RouterNode
+from src.utils.nodes import ErrorHandlerNode, RetrievalNode, RouterNode
 from tests.doubles import ChatBackend, RecordingChatAgent
 from tests.factories import make_agent_state, make_chat_payload
 from tests.helpers import parse_sse_frames
@@ -181,60 +178,6 @@ async def test_stream_status_excludes_internal_workflow_payload(
     assert "fixture source excerpt" not in response.text
     assert "fixture rewritten question" not in response.text
     assert "fixture internal entity" not in response.text
-
-
-@pytest.mark.parametrize("path", ["/chat/stream", "/chat"])
-async def test_chat_publishes_only_the_edited_answer_and_safe_citation(
-    api_client, chat_backend, valid_academic_message, path
-) -> None:
-    async def route(state):
-        return {"current_intent": "query_document"}
-
-    async def retrieve(state):
-        return {
-            "retrieved_chunks": [
-                {
-                    "chunk_id": "doc:chunk:0",
-                    "document_id": "doc",
-                    "filename": "rules.pdf",
-                    "score": 0.9,
-                    "text": "Syaratnya 144 SKS. Kontak: reader@example.invalid.",
-                }
-            ]
-        }
-
-    service = ResponseGenerationService(
-        llm_provider=lambda: FakeListChatModel(responses=["Syaratnya 120 SKS [1]."]),
-        grounding_editor=GroundedAnswerEditor(
-            llm_provider=lambda: FakeListChatModel(responses=["Syaratnya 144 SKS [1]."])
-        ),
-    )
-    nodes = WorkflowNodes(
-        SimpleNamespace(run=route),
-        SimpleNamespace(run=retrieve),
-        ResponseNode(service=service),
-        ErrorHandlerNode(),
-    )
-    chat_backend.agent_factory = lambda thread_id: PASsistantAgent(
-        thread_id, app_factory=lambda checkpointer: compile_app(checkpointer, nodes)
-    )
-
-    response = await api_client.post(path, json={"message": valid_academic_message})
-
-    assert response.status_code == 200
-    answer = "Syaratnya 144 SKS [1]."
-    if path == "/chat/stream":
-        frames = parse_sse_frames(response.text)
-        deltas = "".join(
-            frame["data"]["text"] for frame in frames if frame["event"] == "message.delta"
-        )
-        assert deltas == answer
-        result = frames[-1]["data"]
-    else:
-        result = response.json()
-    assert result["response"] == answer
-    assert "reader@example.invalid" not in response.text
-    assert "[email disamarkan]" in result["citations"][0]["snippet"]
 
 
 async def test_stale_cursor_does_not_replay_a_different_run(

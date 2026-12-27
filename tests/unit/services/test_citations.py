@@ -1,6 +1,6 @@
 """Unit tests for CitationBuilder and ResponseGenerationService citation processing."""
 
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 from langchain_core.messages import AIMessage, HumanMessage
 
@@ -92,7 +92,7 @@ def test_unit_citation_builder_sequential_ids_and_metadata() -> None:
             "breadcrumb": "BAB III > Persyaratan Kelulusan",
             "text": "Mahasiswa wajib menyelesaikan 148 SKS.",
             "final_score": 0.95,
-            "source_locations": [{"page": 4}],  # 0-based index -> page 5
+            "source_locations": [{"page": 5}],  # 1-based page number from indexing
         },
         {
             "document_id": "doc-02",
@@ -102,7 +102,7 @@ def test_unit_citation_builder_sequential_ids_and_metadata() -> None:
             "section_id": "Semester 5",
             "text": "Mata kuliah pilihan semester 5.",
             "final_score": 0.82,
-            "source_locations": [{"page": 11}],  # 0-based index -> page 12
+            "source_locations": [{"page": 12}],  # 1-based page number from indexing
         },
     ]
 
@@ -191,8 +191,18 @@ def test_unit_response_generation_with_llm_returns_numeric_citations() -> None:
         session_id="test-session",
         messages=[HumanMessage(content="Berapa SKS untuk lulus?")],
         retrieved_chunks=[
-            {"document_id": "d1", "filename": "Pedoman.pdf", "text": "Minimal 148 SKS.", "score": 0.90},
-            {"document_id": "d2", "filename": "Kurikulum.pdf", "text": "Struktur kurikulum.", "score": 0.70},
+            {
+                "document_id": "d1",
+                "filename": "Pedoman.pdf",
+                "text": "Minimal 148 SKS.",
+                "score": 0.90,
+            },
+            {
+                "document_id": "d2",
+                "filename": "Kurikulum.pdf",
+                "text": "Struktur kurikulum.",
+                "score": 0.70,
+            },
         ],
     )
 
@@ -359,23 +369,19 @@ def test_unit_citation_builder_formats_ieee_reference() -> None:
                 "doc_title": "Pedoman Akademik 2024",
                 "text": "Mahasiswa wajib menempuh 144 SKS.",
                 "final_score": 0.95,
-                "source_locations": [{"page": 4}],
+                "source_locations": [{"page": 5}],
             }
         ]
     )
 
     assert citations[0].id == 1
-    assert citations[0].formatted == (
-        '[1] "Pedoman Akademik 2024," Pedoman_Akademik.pdf, p. 5.'
-    )
+    assert citations[0].formatted == ('[1] "Pedoman Akademik 2024," Pedoman_Akademik.pdf, p. 5.')
 
 
 def test_unit_ieee_reference_falls_back_to_filename() -> None:
     """A chunk without a document title still gets a usable IEEE reference."""
     builder = CitationBuilder(limit=1)
-    citations = builder.build(
-        [{"filename": "Pedoman.pdf", "text": "Rule.", "final_score": 0.9}]
-    )
+    citations = builder.build([{"filename": "Pedoman.pdf", "text": "Rule.", "final_score": 0.9}])
 
     assert citations[0].formatted == '[1] "Pedoman.pdf."'
 
@@ -390,12 +396,24 @@ def test_unit_ieee_reference_skips_redundant_filename() -> None:
                 "doc_title": "Kurikulum 2021",
                 "text": "Rule.",
                 "final_score": 0.9,
-                "source_locations": [{"page": 0}],
+                "source_locations": [{"page": 1}],
             }
         ]
     )
 
     assert citations[0].formatted == '[1] "Kurikulum 2021," p. 1.'
+
+
+def test_unit_display_page_uses_one_based_page_and_rejects_invalid_values() -> None:
+    """_display_page preserves 1-based page numbers without adding +1 and ignores invalid pages."""
+    builder = CitationBuilder(limit=5)
+    assert builder._display_page([{"page": 1}]) == 1
+    assert builder._display_page([{"page": 7}]) == 7
+    assert builder._display_page([{"page": 0}]) is None
+    assert builder._display_page([{"page": -1}]) is None
+    assert builder._display_page([{"page": True}]) is None
+    assert builder._display_page([{"page": "abc"}]) is None
+    assert builder._display_page([]) is None
 
 
 def test_unit_generate_sends_citation_ids_to_the_llm() -> None:
@@ -499,3 +517,63 @@ def test_unit_citation_builder_exposes_origin_and_neighbor_of() -> None:
     assert graph_chunk.is_cited is False
     assert graph_chunk.origin == "graph"
     assert graph_chunk.neighbor_of is None
+
+
+async def test_unit_response_generation_calls_with_citation_ids_once_per_turn() -> None:
+    """generate() and agenerate() each assign citation IDs once and preserve exact Citations."""
+    chunks = [
+        {
+            "document_id": "doc-1",
+            "chunk_id": "doc-1:chunk:0",
+            "chunk_index": 0,
+            "filename": "Pedoman.pdf",
+            "doc_title": "Pedoman Akademik",
+            "breadcrumb": "BAB I > Ketentuan",
+            "text": "Minimal 148 SKS.",
+            "score": 0.92,
+            "source_locations": [{"page": 3}],
+        },
+        {
+            "document_id": "doc-1",
+            "chunk_id": "doc-1:chunk:1",
+            "chunk_index": 1,
+            "filename": "Pedoman.pdf",
+            "doc_title": "Pedoman Akademik",
+            "text": "Maksimal masa studi 14 semester.",
+            "origin": "neighbor",
+            "neighbor_of": "doc-1:chunk:0",
+            "score": 0.92,
+            "source_locations": [{"page": 4}],
+        },
+    ]
+    expected_citations = CitationBuilder().build(chunks)
+    expected_citations[0].is_cited = True
+
+    sync_builder = CitationBuilder()
+    sync_spy = MagicMock(wraps=sync_builder.with_citation_ids)
+    sync_builder.with_citation_ids = sync_spy  # type: ignore[method-assign]
+    mock_llm = MagicMock()
+    mock_llm.invoke.return_value = AIMessage(content="Minimal 148 SKS [1].")
+    mock_llm.ainvoke = AsyncMock(return_value=AIMessage(content="Minimal 148 SKS [1]."))
+
+    sync_service = ResponseGenerationService(
+        citation_builder=sync_builder,
+        llm_provider=lambda: mock_llm,
+    )
+    state = AgentState(messages=[HumanMessage(content="Berapa SKS?")], retrieved_chunks=chunks)
+    sync_result = sync_service.generate(state)
+
+    assert sync_spy.call_count == 1
+    assert sync_result["citations"] == expected_citations
+
+    async_builder = CitationBuilder()
+    async_spy = MagicMock(wraps=async_builder.with_citation_ids)
+    async_builder.with_citation_ids = async_spy  # type: ignore[method-assign]
+    async_service = ResponseGenerationService(
+        citation_builder=async_builder,
+        llm_provider=lambda: mock_llm,
+    )
+    async_result = await async_service.agenerate(state)
+
+    assert async_spy.call_count == 1
+    assert async_result["citations"] == expected_citations

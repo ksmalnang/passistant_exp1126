@@ -176,6 +176,14 @@ valid_intents = {
     "general_chat",
 }
 
+INTENT_INSTRUCTIONS = (
+    "Classify the latest user message into exactly one intent "
+    "category, reading it in the context of the conversation. "
+    "Use query_document for academic policies, indexed document "
+    "contents, and follow-ups asking about a term, code, group, or "
+    "table entry mentioned in the previous answer."
+)
+
 INTENT_LABELS: dict[str, str] = {
     "query_document": (
         "The user is asking about academic policies, institutional or study program "
@@ -306,15 +314,7 @@ class JevIntentClassifier:
             client = self._decision_client or get_decision_client()
             answer = await client.ask_choice(
                 state=_decision_state(user_text, history),
-                instructions=(
-                    "Classify the latest user message into exactly one intent "
-                    "category, reading it in the context of the conversation. "
-                    "Use query_document for academic policies, indexed document "
-                    "contents, and follow-ups asking about a term, code, group, or "
-                    "table entry mentioned in the previous answer. Personal record "
-                    "lookups and attachments are unavailable; use general_chat for "
-                    "those requests."
-                ),
+                instructions=INTENT_INSTRUCTIONS,
                 criteria=INTENT_LABELS,
                 session_id=session_id,
             )

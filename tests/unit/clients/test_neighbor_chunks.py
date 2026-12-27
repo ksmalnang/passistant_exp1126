@@ -1,6 +1,7 @@
 """Neighbor context from Qdrant after the final reranked seed selection."""
 
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -374,3 +375,61 @@ def test_unit_context_builder_marks_neighbor_excerpts_as_adjacent_continuation()
 
     assert "[1] a.pdf (adjacent context - continuation only)" in lines[1]
     assert "[2] a.pdf (score: 0.88)" in lines[2]
+
+
+async def test_unit_neighbors_skip_scroll_when_adjacent_positions_already_present(
+    store: VectorStoreTools,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """expand_neighbors skips Qdrant scroll when all adjacent positions are already present."""
+    scroll = Mock()
+    monkeypatch.setattr(store.client, "scroll", scroll)
+    results = [
+        {"chunk_id": "a:chunk:1", "document_id": "a", "chunk_index": 1, "score": 0.9},
+        {
+            "chunk_id": "a:chunk:0",
+            "document_id": "a",
+            "chunk_index": 0,
+            "origin": "neighbor",
+            "neighbor_of": "a:chunk:1",
+            "score": 0.9,
+        },
+        {
+            "chunk_id": "a:chunk:2",
+            "document_id": "a",
+            "chunk_index": 2,
+            "origin": "neighbor",
+            "neighbor_of": "a:chunk:1",
+            "score": 0.9,
+        },
+    ]
+
+    assert await store.expand_neighbors(results) == results
+    scroll.assert_not_called()
+
+
+async def test_unit_neighbors_exclude_already_present_positions_from_scroll_filter(
+    store: VectorStoreTools,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Adjacent seeds exclude each other's positions from the Qdrant scroll filter."""
+    captured_filters: list[Any] = []
+    orig_scroll = store.client.scroll
+
+    def spy_scroll(**kwargs: Any) -> Any:
+        captured_filters.append(kwargs["scroll_filter"])
+        return orig_scroll(**kwargs)
+
+    monkeypatch.setattr(store.client, "scroll", spy_scroll)
+    seeds = [
+        {"chunk_id": "a:chunk:1", "document_id": "a", "chunk_index": 1, "score": 0.9},
+        {"chunk_id": "a:chunk:2", "document_id": "a", "chunk_index": 2, "score": 0.8},
+    ]
+
+    expanded = await store.expand_neighbors(seeds)
+
+    assert [chunk["chunk_id"] for chunk in expanded[2:]] == ["a:chunk:0", "a:chunk:3"]
+    assert len(captured_filters) == 1
+    doc_filter = captured_filters[0].should[0]
+    chunk_index_condition = doc_filter.must[1]
+    assert chunk_index_condition.match.any == [0, 3]

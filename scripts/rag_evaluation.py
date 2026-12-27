@@ -142,7 +142,7 @@ async def capture(pack: Path, split: str, out: Path) -> None:
     from src.services.followup import JevFollowUpClassifier
     from src.services.response_generation import ResponseContextBuilder
     from src.utils.nodes import ErrorHandlerNode, ResponseNode, RetrievalNode, RouterNode
-    from src.utils.nodes.prompts import GROUNDING_EDITOR_PROMPT, RESPONSE_SYSTEM_PROMPT
+    from src.utils.nodes.prompts import RESPONSE_SYSTEM_PROMPT
 
     # Observe the real merge before graph expansion can evict a ranked seed.
     primary: list[dict] = []
@@ -200,17 +200,12 @@ async def capture(pack: Path, split: str, out: Path) -> None:
         "LLM_REASONING_EFFORT",
         "QUERY_REWRITE_MODEL",
         "QUERY_REWRITE_PROVIDER",
-        "GROUNDING_EDITOR_ENABLED",
         "CHUNK_SIZE_TOKENS",
         "CHUNK_OVERLAP_TOKENS",
         "CHUNK_ENCODING",
         "GLM_LAYOUT_MODEL",
         "REDIS_CACHE_TTL_SECONDS",
     )
-    prompts = {
-        "response": (settings.RESPONSE_PROMPT_FILE, RESPONSE_SYSTEM_PROMPT),
-        "editor": (settings.GROUNDING_EDITOR_PROMPT_FILE, GROUNDING_EDITOR_PROMPT),
-    }
     manifest = {
         "run_id": out.name,
         "started_at": datetime.now(UTC).isoformat(),
@@ -228,8 +223,7 @@ async def capture(pack: Path, split: str, out: Path) -> None:
         "concurrency": 1,
         "active_settings": {name: getattr(settings, name) for name in active_settings},
         "prompt_sha256": {
-            key: hashlib.sha256((path.read_text("utf-8") if path else default).encode()).hexdigest()
-            for key, (path, default) in prompts.items()
+            "response": hashlib.sha256(RESPONSE_SYSTEM_PROMPT.encode()).hexdigest(),
         },
         "indexed_chunks_per_doc": counts,
     }

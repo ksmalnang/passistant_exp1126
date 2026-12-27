@@ -211,7 +211,6 @@ async def test_create_chunk_inherits_metadata_embeds_and_syncs_graph() -> None:
     assert isinstance(stored.vector, dict)
     assert "" in stored.vector and "bm25" in stored.vector
     assert "search:" in cache.prefixes
-    assert "doc:doc-1:" in cache.prefixes
     graph.index_chunks.assert_called_once()
 
 
@@ -245,7 +244,6 @@ async def test_update_chunk_metadata_only_skips_reembedding() -> None:
     assert vs.upsert_calls == 0
     assert vs.overwrite_payload_calls == 1
     assert "search:" in cache.prefixes
-    assert "doc:doc-1:" in cache.prefixes
     graph.index_chunks.assert_called_once()
 
 
@@ -293,7 +291,6 @@ def test_delete_chunk_syncs_chunk_or_document_in_graph() -> None:
     graph.delete_chunk.assert_called_once_with("doc-1:chunk:0")
     graph.delete_document.assert_not_called()
     assert "search:" in cache.prefixes
-    assert "doc:doc-1:" in cache.prefixes
 
     graph.delete_document.side_effect = ConnectionError("Neo4j offline")
     last = service.delete_chunk("doc-1", "doc-1:chunk:1")

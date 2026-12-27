@@ -50,6 +50,7 @@ def offline_graph_sync(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureR
         settings = get_settings()
         monkeypatch.setattr(settings, "GRAPH_SYNC_ENABLED", False)
         monkeypatch.setattr(settings, "TELEGRAM_ENABLED", False)
+        monkeypatch.setattr(settings, "JEV_GUARDRAILS_ENABLED", False)
 
 
 @pytest.fixture

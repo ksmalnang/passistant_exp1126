@@ -11,6 +11,7 @@ from langchain_core.messages import HumanMessage
 from qdrant_client import QdrantClient, models
 from redis.exceptions import RedisError
 
+from src.clients.redis import RedisCache
 from src.config import get_settings
 from src.services.document_deletion import DocumentDeletionService
 from src.services.ocr_cache import OCRCache
@@ -74,7 +75,9 @@ class _FakeQdrant:
         return None
 
     def query_points(self, **kwargs: Any) -> Any:
-        point = SimpleNamespace(id="c1", score=0.9, payload={"chunk_id": "c1", "text": "beban studi"})
+        point = SimpleNamespace(
+            id="c1", score=0.9, payload={"chunk_id": "c1", "text": "beban studi"}
+        )
         return SimpleNamespace(points=[point])
 
 
@@ -329,3 +332,105 @@ def test_unit_bm25_embedder_uses_fastembed_cache_dir_setting(
 
     assert captured[0]["cache_dir"] == "fastembed_cache"
     assert Settings(FASTEMBED_CACHE_DIR="   ").FASTEMBED_CACHE_DIR is None
+
+
+async def test_unit_disabled_redis_cache_skips_cache_calls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Disabled RedisCache skips revision lookups, reads, and writes in both search methods."""
+    embeddings = _FakeEmbeddings()
+    monkeypatch.setattr("src.utils.vector_store.tools.get_embeddings", lambda: embeddings)
+    cache = RedisCache(redis_url=None, key_prefix="test", default_ttl_seconds=60)
+    assert cache.enabled is False
+
+    revision_calls = 0
+
+    def fail_revision(*args: Any, **kwargs: Any) -> Any:
+        nonlocal revision_calls
+        revision_calls += 1
+        return "rev"
+
+    monkeypatch.setattr("src.utils.vector_store.search.search_cache_revision", fail_revision)
+    for method in ("get_json", "get_many_json", "set_json", "set_many_json"):
+        monkeypatch.setattr(cache, method, Mock(side_effect=AssertionError(f"{method} called")))
+
+    store = VectorStoreTools(client=_FakeQdrant(), cache=cache)
+    store.retrieval_strategy = "similarity"
+
+    single = await store.search_similar("beban sks", top_k=3)
+    many = await store.search_many(["pembayaran dpp", "syarat perwalian"], top_k=3)
+
+    assert revision_calls == 0
+    assert single[0]["chunk_id"] == "c1"
+    assert len(many) == 2
+    assert all(result[0]["chunk_id"] == "c1" for result in many)
+
+
+async def test_unit_enabled_redis_cache_uses_batched_get_and_set_in_search_many(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Enabled RedisCache uses get_many_json and set_many_json instead of per-key loops."""
+    embeddings = _FakeEmbeddings()
+    monkeypatch.setattr("src.utils.vector_store.tools.get_embeddings", lambda: embeddings)
+
+    class _FakeRedisClient:
+        def __init__(self) -> None:
+            self.data: dict[str, str] = {}
+
+        def get(self, key: str) -> str | None:
+            return self.data.get(key)
+
+        def mget(self, keys: list[str]) -> list[str | None]:
+            return [self.data.get(key) for key in keys]
+
+        def pipeline(self, transaction: bool = False) -> Any:
+            data = self.data
+
+            class _Pipe:
+                def __init__(self) -> None:
+                    self.ops: list[tuple[str, str]] = []
+
+                def set(self, key: str, val: str) -> None:
+                    self.ops.append((key, val))
+
+                def setex(self, key: str, expiry: int, val: str) -> None:
+                    self.ops.append((key, val))
+
+                def execute(self) -> None:
+                    for key, val in self.ops:
+                        data[key] = val
+
+            return _Pipe()
+
+    cache = RedisCache(redis_url=None, key_prefix="test", default_ttl_seconds=60)
+    cache.client = _FakeRedisClient()  # type: ignore[assignment]
+    assert cache.enabled is True
+
+    get_many_spy = Mock(wraps=cache.get_many_json)
+    set_many_spy = Mock(wraps=cache.set_many_json)
+    get_json_spy = Mock(wraps=cache.get_json)
+    set_json_spy = Mock(wraps=cache.set_json)
+    monkeypatch.setattr(cache, "get_many_json", get_many_spy)
+    monkeypatch.setattr(cache, "set_many_json", set_many_spy)
+    monkeypatch.setattr(cache, "get_json", get_json_spy)
+    monkeypatch.setattr(cache, "set_json", set_json_spy)
+
+    store = VectorStoreTools(client=_FakeQdrant(), cache=cache)
+    store.retrieval_strategy = "similarity"
+
+    queries = ["pembayaran dpp", "syarat perwalian"]
+    first = await store.search_many(queries, top_k=3)
+    second = await store.search_many(queries, top_k=3)
+
+    assert second == first
+    assert get_many_spy.call_count == 2
+    assert len(get_many_spy.call_args_list[0].args[0]) == 2
+    assert set_many_spy.call_count == 1
+    assert len(set_many_spy.call_args.args[0]) == 2
+    # Only search_revision should use single-key get_json; search results use get_many/set_many.
+    assert [call.args[0] for call in get_json_spy.call_args_list] == [
+        "search_revision",
+        "search_revision",
+    ]
+    set_json_spy.assert_not_called()
+    assert embeddings.batches == [queries]

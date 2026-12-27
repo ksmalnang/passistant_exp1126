@@ -17,6 +17,7 @@ from src.config import get_settings
 from src.services.chunking import build_chunk_breadcrumbs, split_token_spans
 from src.services.document_locks import knowledge_base_lock
 from src.utils.state import DocumentUpload
+from src.utils.vector_store.bm25 import BM25VectorOperations
 
 logger = logging.getLogger(__name__)
 
@@ -139,9 +140,6 @@ class DocumentIndexingService:
                 graph_issues = self._sync_graph(document.document_id, points)
             finally:
                 invalidate_search_cache(self._cache)
-
-        self._cache.add_to_set("indexed_documents", document.document_id, ttl_seconds=0)
-        self._cache.delete_prefix(f"doc:{document.document_id}:")
 
         indexed_chars = sum(len(chunk.text) for chunk in chunks)
         logger.info(
@@ -267,8 +265,18 @@ class DocumentIndexingService:
         if all_embeddings:
             self._vs._ensure_collection_for_vector_size(len(all_embeddings[0]))
 
+        bm25_vectors: list[Any]
+        if self._vs._supports_bm25_vectors():
+            bm25_ops = self._vs
+            if isinstance(bm25_ops, BM25VectorOperations):
+                bm25_vectors = bm25_ops._build_bm25_vectors(all_texts)
+            else:
+                bm25_vectors = [self._vs._build_bm25_vector(text) for text in all_texts]
+        else:
+            bm25_vectors = [None] * len(chunks)
+
         points: list[PointStruct] = []
-        for chunk, embedding in zip(chunks, all_embeddings, strict=True):
+        for chunk, embedding, bm25_vector in zip(chunks, all_embeddings, bm25_vectors, strict=True):
             payload: dict[str, Any] = {
                 "chunk_id": chunk.chunk_id,
                 "text": chunk.text,
@@ -290,13 +298,6 @@ class DocumentIndexingService:
                 payload["breadcrumb"] = chunk.breadcrumb
 
             vectors: dict[str, Any] | list[float] = embedding
-            bm25_vector = None
-            if self._vs._supports_bm25_vectors():
-                bm25_input = (
-                    f"{chunk.breadcrumb}\n{chunk.text}" if chunk.breadcrumb else chunk.text
-                )
-                bm25_vector = self._vs._build_bm25_vector(bm25_input)
-
             if bm25_vector is not None:
                 vectors = {
                     "": embedding,

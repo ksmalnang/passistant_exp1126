@@ -68,12 +68,45 @@ def make_citation(
     )
 
 
-def build_pdf_bytes(lines: list[str], *, font_size: int = 12) -> bytes:
-    """Build a minimal single-page PDF whose text extractors can read.
+def build_pdf_bytes(lines: list[str], *, font_size: int = 32) -> bytes:
+    """Build a single-page PDF readable by both pypdf and GLM-OCR.
 
-    Used by system tests that need a self-generated document with a known,
-    unique fact instead of a checked-in binary fixture.
+    Renders text onto an A4 page image via Pillow when available so external
+    vision/layout OCR APIs accept the PDF; falls back to a minimal raw PDF
+    otherwise.
     """
+    try:
+        from io import BytesIO
+
+        from PIL import Image, ImageDraw, ImageFont
+
+        image = Image.new("RGB", (1240, 1754), "white")
+        draw = ImageDraw.Draw(image)
+        font: Any = None
+        for font_name in ("arial.ttf", "DejaVuSans.ttf"):
+            try:
+                font = ImageFont.truetype(font_name, font_size)
+                break
+            except OSError:
+                continue
+        if font is None:
+            font = ImageFont.load_default(size=font_size)
+
+        y = 100
+        line_step = int(font_size * 1.8)
+        for line in lines:
+            draw.text((80, y), line, fill="black", font=font)
+            y += line_step
+
+        buffer = BytesIO()
+        image.save(buffer, format="PDF", resolution=150.0)
+        return buffer.getvalue()
+    except ImportError:
+        return _build_minimal_pdf_bytes(lines, font_size=12)
+
+
+def _build_minimal_pdf_bytes(lines: list[str], *, font_size: int = 12) -> bytes:
+    """Fallback minimal PDF builder when Pillow is unavailable."""
     text_ops = ["BT", f"/F1 {font_size} Tf", "72 720 Td", f"{font_size + 6} TL"]
     for line in lines:
         escaped = line.replace("\\", r"\\").replace("(", r"\(").replace(")", r"\)")

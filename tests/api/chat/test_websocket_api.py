@@ -353,3 +353,35 @@ async def test_websocket_run_completed_exposes_citation_origin_and_neighbor_of(
     assert citations[1]["origin"] == "neighbor"
     assert citations[1]["neighbor_of"] == "doc-0001:chunk:5"
     assert _errors(caplog) == []
+
+
+async def test_websocket_refuses_out_of_scope_without_starting_agent(
+    app, chat_backend, monkeypatch, caplog
+):
+    """Out-of-scope verdicts emit a completed refusal event without invoking the agent."""
+    from src.api.routes import websocket as ws_route
+    from src.guardrails.input_guard import InputGuard
+    from src.guardrails.refusal import MAX_REFUSAL_CHARS
+    from tests.doubles import FakeDecisionClient
+
+    monkeypatch.setattr(
+        ws_route,
+        "_guard",
+        InputGuard(decision_client=FakeDecisionClient(noul_by_question={"out_of_scope": 0.9})),
+    )
+    connection = _SocketTransport(
+        {"type": "websocket.receive", "text": "Buatin script Python dong"},
+        {"type": "websocket.disconnect", "code": 1000},
+    )
+
+    await connection.run(app)
+
+    events = connection.events()
+    assert [event["event_type"] for event in events] == [
+        "run.started",
+        "message.delta",
+        "run.completed",
+    ]
+    assert 0 < len(events[-1]["data"]["response"]) <= MAX_REFUSAL_CHARS
+    assert chat_backend.agents == []
+    assert _errors(caplog) == []

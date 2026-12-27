@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import re
+from contextlib import suppress
 from typing import Any
 
 import tiktoken
@@ -228,55 +229,73 @@ class RetrievalNode:
             return {}
 
         raw_query = state.retrieval_query.strip()
+        if not raw_query:
+            return {
+                "retrieved_chunks": [],
+                "requires_retrieval": False,
+                "response_confidence": 0.0,
+                "retrieval_warning": (
+                    "The retriever did not receive a usable query. "
+                    "Ask the user to restate the question."
+                ),
+            }
         history = self._conversation_history(state)
-        has_prior_context = bool(
-            history or state.resolved_query or state.conversation_evidence
-        )
+        has_prior_context = bool(history or state.resolved_query or state.conversation_evidence)
+        retain_task: asyncio.Task[list[dict[str, Any]]] | None = None
         try:
-            follow_up = await self._resolve_follow_up(
-                raw_query,
-                history,
-                state.session_id,
-                has_prior_context=has_prior_context,
-            )
-            queries = await self._build_queries(state, history, follow_up=follow_up)
-            if not queries:
-                return {
-                    "retrieved_chunks": [],
-                    "requires_retrieval": False,
-                    "response_confidence": 0.0,
-                    "retrieval_warning": (
-                        "The retriever did not receive a usable query. "
-                        "Ask the user to restate the question."
-                    ),
-                }
-            merged_results: list[dict[str, Any]] = []
-            strategy = getattr(self.vector_tools, "retrieval_strategy", "similarity")
-            joint_ranking = strategy == "reranker"
-            candidate_limit = self.top_k * self.candidate_multiplier
-            search_options: dict[str, Any] = {"rerank": False} if joint_ranking else {}
-            search_coro = self.vector_tools.search_many(
-                queries=queries,
-                document_type=None,
-                top_k=candidate_limit if joint_ranking else self.top_k,
-                score_threshold=0.2,
-                **search_options,
-            )
             if state.conversation_evidence:
-                query_results_list, previous_evidence = await asyncio.gather(
-                    search_coro,
-                    self.vector_tools.retain_current_chunks(state.conversation_evidence),
+                retain_task = asyncio.create_task(
+                    self.vector_tools.retain_current_chunks(state.conversation_evidence)
                 )
-            else:
-                query_results_list = await search_coro
-                previous_evidence = []
+            try:
+                follow_up = await self._resolve_follow_up(
+                    raw_query,
+                    history,
+                    state.session_id,
+                    has_prior_context=has_prior_context,
+                )
+                queries = await self._build_queries(state, history, follow_up=follow_up)
+                if not queries:
+                    return {
+                        "retrieved_chunks": [],
+                        "requires_retrieval": False,
+                        "response_confidence": 0.0,
+                        "retrieval_warning": (
+                            "The retriever did not receive a usable query. "
+                            "Ask the user to restate the question."
+                        ),
+                    }
+                merged_results: list[dict[str, Any]] = []
+                strategy = getattr(self.vector_tools, "retrieval_strategy", "similarity")
+                joint_ranking = strategy == "reranker"
+                candidate_limit = self.top_k * self.candidate_multiplier
+                search_options: dict[str, Any] = {"rerank": False} if joint_ranking else {}
+                search_coro = self.vector_tools.search_many(
+                    queries=queries,
+                    document_type=None,
+                    top_k=candidate_limit if joint_ranking else self.top_k,
+                    score_threshold=0.2,
+                    **search_options,
+                )
+                if retain_task is not None:
+                    query_results_list, previous_evidence = await asyncio.gather(
+                        search_coro,
+                        retain_task,
+                    )
+                else:
+                    query_results_list = await search_coro
+                    previous_evidence = []
+            finally:
+                if retain_task is not None:
+                    if not retain_task.done():
+                        retain_task.cancel()
+                    with suppress(BaseException):
+                        await retain_task
             for query, query_results in zip(queries, query_results_list, strict=True):
                 merged_results = self._merge_results(merged_results, query_results, query)
 
             canonical_query = (
-                queries[0]
-                if follow_up
-                else (queries[1] if len(queries) > 1 else queries[0])
+                queries[0] if follow_up else (queries[1] if len(queries) > 1 else queries[0])
             )
             carry_follow_up = (
                 follow_up
@@ -379,8 +398,7 @@ class RetrievalNode:
         """Detect wording that explicitly asks for the user's own record data."""
         lowered = query.lower()
         return any(
-            re.search(rf"\b{re.escape(term)}", lowered)
-            for term in self._PERSONAL_RECORD_TERMS
+            re.search(rf"\b{re.escape(term)}", lowered) for term in self._PERSONAL_RECORD_TERMS
         )
 
     def _looks_referential(self, query: str) -> bool:
@@ -392,8 +410,7 @@ class RetrievalNode:
         has_reference = any(word in self._REFERENCE_WORDS for word in words)
         has_phrase = any(phrase in lowered for phrase in self._REFERENCE_PHRASES)
         has_suffix = any(
-            word.endswith("nya") and word not in self._NON_POSSESSIVE_NYA
-            for word in words
+            word.endswith("nya") and word not in self._NON_POSSESSIVE_NYA for word in words
         )
         return has_reference or has_phrase or has_suffix
 
@@ -448,16 +465,18 @@ class RetrievalNode:
         has_prior_context: bool = True,
     ) -> bool:
         """Ask Jev whether the message needs the previous conversation when prior turns exist."""
+        if not has_prior_context:
+            return False
+
         def _heuristic() -> bool:
             if self._looks_referential(query):
                 return True
             return (
-                has_prior_context
-                and self._looks_like_drill_down(query)
+                self._looks_like_drill_down(query)
                 and len(query.split()) <= self._FOLLOW_UP_MAX_WORDS
             )
 
-        if not has_prior_context or self._follow_up_classifier is None:
+        if self._follow_up_classifier is None:
             return _heuristic()
         verdict = await self._follow_up_classifier.needs_previous_context(
             query, history, session_id=session_id
@@ -553,8 +572,7 @@ class RetrievalNode:
         if self._STRUCTURAL_ROMAN_PATTERN.search(query):
             return self._STRUCTURAL_ROMAN_PATTERN.sub(
                 lambda m: (
-                    f"{m.group(1)} "
-                    f"{self._ROMAN_TO_ARABIC.get(m.group(2).upper(), m.group(2))}"
+                    f"{m.group(1)} {self._ROMAN_TO_ARABIC.get(m.group(2).upper(), m.group(2))}"
                 ),
                 query,
             )
@@ -593,15 +611,9 @@ class RetrievalNode:
                     {
                         "score": tagged.get("score"),
                         "final_score": tagged.get("final_score", tagged.get("score")),
-                        "retrieval_score": tagged.get(
-                            "retrieval_score", existing.get("retrieval_score")
-                        ),
                         "reranker_score": tagged.get(
                             "reranker_score", existing.get("reranker_score")
                         ),
-                        "vector_score": tagged.get("vector_score", existing.get("vector_score")),
-                        "bm25_score": tagged.get("bm25_score", existing.get("bm25_score")),
-                        "rrf_score": tagged.get("rrf_score", existing.get("rrf_score")),
                         "matched_query": query_variant,
                     }
                 )
@@ -660,9 +672,7 @@ class RetrievalNode:
     def _extract_query_terms(self, query: str) -> set[str]:
         tokens = self._WORD_PATTERN.findall(query.lower())
         meaningful = {
-            token
-            for token in tokens
-            if len(token) > 1 and token not in self._CONFIDENCE_STOPWORDS
+            token for token in tokens if len(token) > 1 and token not in self._CONFIDENCE_STOPWORDS
         }
         return meaningful or set(tokens)
 

@@ -29,30 +29,16 @@ from langgraph.checkpoint.memory import InMemorySaver
 from src.config import configure_logging, get_settings
 from src.graphs.checkpointing import create_checkpointer
 from src.graphs.workflow import compile_app, get_compiled_app
+from src.guardrails.input_guard import InputGuard
+from src.guardrails.refusal import generate_refusal
 from src.services.contracts import AgentStreamUpdate
 from src.telemetry import current_run
+from src.utils.messages import conversation_transcript, message_text
 from src.utils.nodes.error_handler import safe_error_message
 from src.utils.state import AgentState
 
 configure_logging()
 logger = logging.getLogger(__name__)
-
-
-def _message_content_to_text(content: Any) -> str:
-    """Normalize LangChain message content into plain text."""
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        parts: list[str] = []
-        for item in content:
-            if isinstance(item, str):
-                parts.append(item)
-            elif isinstance(item, dict):
-                text = item.get("text")
-                if text is not None:
-                    parts.append(str(text))
-        return "\n".join(part for part in parts if part)
-    return str(content)
 
 
 class PASsistantAgent:
@@ -92,33 +78,39 @@ class PASsistantAgent:
     async def chat(
         self,
         message: str,
+        *,
+        intent: str | None = None,
     ) -> str:
         """
         Send a text message to the agent.
 
         Args:
             message: User message text
+            intent: Optional intent pre-classified by the unified input guard
 
         Returns:
             Agent response text
         """
-        final_state = await self.chat_with_state(message)
+        final_state = await self.chat_with_state(message, intent=intent)
         return self._extract_response_text(final_state)
 
     async def chat_with_state(
         self,
         message: str,
+        *,
+        intent: str | None = None,
     ) -> AgentState:
         """
         Run one chat turn and return the final workflow state.
 
         Args:
             message: User message text
+            intent: Optional intent pre-classified by the unified input guard
 
         Returns:
             Final agent state after graph execution
         """
-        state = self._build_initial_state(message)
+        state = self._build_initial_state(message, preclassified_intent=intent)
         config = self._build_run_config()
 
         try:
@@ -141,6 +133,8 @@ class PASsistantAgent:
     async def stream_chat(
         self,
         message: str,
+        *,
+        intent: str | None = None,
     ) -> AsyncIterator[AgentStreamUpdate]:
         """
         Stream agent responses for real-time updates.
@@ -149,11 +143,12 @@ class PASsistantAgent:
 
         Args:
             message: User message text
+            intent: Optional intent pre-classified by the unified input guard
 
         Yields:
             Structured status and final-state updates
         """
-        state = self._build_initial_state(message)
+        state = self._build_initial_state(message, preclassified_intent=intent)
         config = self._build_run_config()
         state_snapshot = state.model_dump()
 
@@ -191,12 +186,32 @@ class PASsistantAgent:
             )
             yield AgentStreamUpdate(kind="final", state=AgentState(**state_snapshot))
 
+    async def aget_history(self, limit: int = 6) -> str | None:
+        """Return recent conversation transcript from the checkpointer, if available."""
+        get_state: object = getattr(self.app, "aget_state", None)
+        if not callable(get_state):
+            return None
+        try:
+            state_obj = await get_state(self._build_run_config())  # type: ignore[reportGeneralTypeIssues]
+        except Exception:
+            return None
+        values = getattr(state_obj, "values", None)
+        messages = values.get("messages") if isinstance(values, dict) else None
+        if not messages:
+            return None
+        return conversation_transcript(messages, limit=limit) or None
+
     def _build_initial_state(
         self,
         message: str,
+        *,
+        preclassified_intent: str | None = None,
     ) -> AgentState:
         """Build the initial graph state for a chat turn."""
-        state = AgentState(session_id=self.session_id)
+        state = AgentState(
+            session_id=self.session_id,
+            preclassified_intent=preclassified_intent,
+        )
         state.messages.append(HumanMessage(content=message))
         return state
 
@@ -249,9 +264,9 @@ class PASsistantAgent:
         if final_state.messages:
             for message in reversed(final_state.messages):
                 if isinstance(message, AIMessage):
-                    return _message_content_to_text(message.content)
+                    return message_text(message.content)
             last_message = final_state.messages[-1]
-            return _message_content_to_text(last_message.content)
+            return message_text(last_message.content)
         return "I processed your request but have no response to provide."
 
 
@@ -281,6 +296,7 @@ async def _chat_loop() -> None:
     print("=" * 60)
 
     agent = PASsistantAgent()
+    guard = InputGuard()
 
     while True:
         try:
@@ -290,7 +306,27 @@ async def _chat_loop() -> None:
                 print("Goodbye!")
                 break
 
-            response = await agent.chat(user_input)
+            history = await agent.aget_history()
+            verdict = await guard.avalidate(
+                user_input,
+                history=history,
+                session_id=agent.session_id,
+            )
+            if verdict.action == "reject":
+                print(f"\nAssistant: Permintaan ditolak ({verdict.reason}).")
+                continue
+            if verdict.action == "refuse":
+                refusal = await generate_refusal(
+                    verdict.reason or "out_of_scope",
+                    verdict.sanitized or user_input,
+                )
+                print(f"\nAssistant: {refusal}")
+                continue
+
+            response = await agent.chat(
+                verdict.sanitized or user_input,
+                intent=verdict.intent,
+            )
             print(f"\nAssistant: {response}")
 
         except (KeyboardInterrupt, EOFError):

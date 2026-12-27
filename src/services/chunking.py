@@ -52,15 +52,14 @@ def split_token_spans(
                 following = remaining[index + 1 :]
                 break
         if separator:
-            starts = (
-                [start]
-                + [
-                    match.start()
-                    for match in re.compile(re.escape(separator)).finditer(text, start, end)
-                    if match.start() > start
-                ]
-                + [end]
-            )
+            starts = [start]
+            pos = start
+            step = len(separator)
+            while (idx := text.find(separator, pos, end)) != -1:
+                if idx > start:
+                    starts.append(idx)
+                pos = idx + step
+            starts.append(end)
         else:
             starts = list(range(start, end + 1))
         spans = []

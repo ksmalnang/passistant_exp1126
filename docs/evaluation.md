@@ -31,6 +31,7 @@ capture serta penilaian manual.
   - [sweep](#sweep)
 - [Artefak Output](#artefak-output)
 - [Membandingkan Strategi Retrieval](#membandingkan-strategi-retrieval)
+- [Evaluasi Multi-Turn](#evaluasi-multi-turn)
 - [Environment Variables](#environment-variables)
 - [Struktur Kode](#struktur-kode)
 - [Troubleshooting](#troubleshooting)
@@ -54,6 +55,10 @@ uv run python -m src.eval <command> [options]
 | `evaluate` | Menilai testset dengan RAGAS dan menulis laporan |
 | `compare` | Menggabungkan beberapa laporan menjadi tabel perbandingan strategi |
 | `sweep` | Menjalankan evaluasi live untuk setiap strategi retrieval, lalu membandingkannya |
+| `validate-multiturn` | Memvalidasi testset multi-turn JSONL dan menampilkan statistik percakapan/turn |
+| `evaluate-multiturn` | Menjalankan dan menilai percakapan multi-turn (per-turn RAG + `MultiTurnSample`) |
+| `compare-multiturn` | Menggabungkan beberapa laporan evaluasi multi-turn lintas strategi |
+| `sweep-multiturn` | Menjalankan `evaluate-multiturn --mode live` per strategi lalu membandingkannya |
 
 ---
 
@@ -515,6 +520,85 @@ berada di `.tmp_probe/chunking_comparison/`; panggilan API tetap dapat berbayar.
 
 ---
 
+## Evaluasi Multi-Turn
+
+Evaluasi multi-turn menjalankan percakapan *scripted* secara berurutan dalam satu sesi melalui
+subcommand terpisah di `ragas-eval` (`validate-multiturn`, `evaluate-multiturn`,
+`compare-multiturn`, `sweep-multiturn`), sehingga seluruh jalur single-turn tetap tidak berubah.
+
+### Format Testset Multi-Turn
+
+Satu baris JSONL mewakili **satu percakapan** (`ConversationSample`) dengan daftar `turns`:
+
+```jsonl
+{"id":"mt_001","turns":[{"user_input":"Halo, saya mau tanya soal cuti kuliah.","metadata":{"turn_type":"greeting"}},{"user_input":"Berapa batas minimal dan maksimal cuti akademik di FT Unpas?","reference":"Cuti akademik minimal 1 tahun akademik dan maksimal 2 tahun akademik.","reference_contexts":["a. Cuti akademik, minimal satu tahun akademik dan maksimal 2 tahun akademik"],"metadata":{"turn_type":"initial","answerable":true,"source_doc_ids":["80842d70-1d93-4a95-9f4f-556a27c0f290"]}},{"user_input":"Kapan jadwal pengurusannya?","standalone_query":"Kapan masa pengurusan cuti akademik di FT Unpas?","reference":"Masa pengurusan cuti akademik adalah 1 Juli hingga 30 September.","reference_contexts":["d. Masa pengurusan cuti akademik adalah 1 Juli - 30 September"],"metadata":{"turn_type":"follow_up","answerable":true,"source_doc_ids":["80842d70-1d93-4a95-9f4f-556a27c0f290"]}}],"reference":"Mahasiswa memahami durasi dan jadwal pengurusan cuti akademik.","reference_topics":["cuti akademik"],"metadata":{"category":"follow_up","topic":"cuti_akademik","author":"passistant","dataset_version":"v1"}}
+```
+
+Aturan validasi ketat (`validate-multiturn`):
+
+- `id` wajib unik dan non-kosong; `turns` wajib berisi minimal satu turn.
+- Setiap turn wajib memiliki `user_input`.
+- **Turn `answerable: false` wajib memiliki `reference`** berisi jawaban abstention/fallback yang diharapkan. Kombinasi `answerable: false` dengan `reference` kosong ditolak oleh validator.
+- **`reference` hanya boleh kosong** pada turn yang ditandai secara eksplisit sebagai non-evaluatif (`metadata.turn_type` bernilai `"greeting"`, `"clarification"`, atau `"chitchat"`, atau `metadata.evaluate_rag: false` dengan `answerable` bukan `false`). Turn non-evaluatif tetap masuk transkrip `MultiTurnSample`, sedangkan metrik RAG per-turn dicatat sebagai `skipped`.
+- `standalone_query` (opsional per turn): pertanyaan mandiri ground-truth yang dipakai sebagai `user_input` judge RAGAS per-turn. Bila tidak diisi pada turn ke-2 dan seterusnya, evaluator otomatis menyusun konteks dari maks 3 turn sebelumnya (6 pesan `User`/`Assistant`, selaras dengan `_HISTORY_LIMIT` di `RouterNode` dan `RetrievalNode`). Evaluator tidak pernah memakai `resolved_query` milik sistem sebagai `user_input` judge agar kesalahan query rewrite tetap terukur.
+- `reference` (opsional per percakapan) dan `reference_topics` (opsional per percakapan) dipakai oleh metrik conversation-level `MultiTurnSample`.
+
+Contoh dataset multi-turn terverifikasi terhadap OCR cache lokal tersedia di
+`tests/fixtures/eval/multiturn_sample_v1.jsonl` beserta fixture responsnya di
+`tests/fixtures/eval/multiturn_sample_v1.responses.json`.
+
+### Mode Eksekusi & Sumber Fixture
+
+- **`--mode live`**: menjalankan workflow LangGraph penuh (`PASsistantAgent`: `RouterNode` → `RetrievalNode` dengan `JevFollowUpClassifier`, query rewrite, dan carry-forward `previous_evidence` → `ResponseNode` / `fallback_response`) dengan `InMemorySaver` terisolasi per percakapan. Percakapan diparalelkan sesuai `--concurrency`, sementara turn di dalam satu percakapan selalu dijalankan berurutan. Jika turn ke-$t$ mengalami kegagalan pipeline, eksekusi turn $t+1 \dots N$ pada percakapan tersebut langsung dihentikan dengan alasan `"Skipped due to upstream turn pipeline failure"`; turn $1 \dots t-1$ yang sudah selesai tetap dinilai skor per-turn-nya, sedangkan metrik conversation-level dicatat gagal `"Skipped due to pipeline failure"`.
+- **`--mode fixture`**: mendukung tiga format input melalui `--fixture`:
+  1. Fixture JSON multi-turn (`{"conv_id": {"turns": [{"response": "...", "retrieved_contexts": [...]}]}}` atau shorthand list turn per ID).
+  2. Laporan evaluasi multi-turn `.json` hasil run sebelumnya (`evaluation_type: "multi_turn"`).
+  3. File `turns.jsonl` hasil `scripts/rag_evaluation.py capture` (dikelompokkan per `id`, diurutkan per `turn`, dengan verifikasi kecocokan teks `question` terhadap `user_input` dataset).
+
+### Metrik Multi-Turn, `skipped`, & Catatan Interpretasi
+
+| Lapisan | Metrik | Keterangan |
+|---|---|---|
+| Per-turn RAG | `faithfulness`, `context_recall`, `factual_correctness` (`mode=f1`), `passage_recall` | Dijalankan pada turn evaluatif; shortcut `--metrics ragas_turn` |
+| Conversation-level (`MultiTurnSample`) | `agent_goal_accuracy`, `agent_goal_accuracy_with_ref`, `agent_goal_accuracy_without_ref`, `topic_adherence` (`mode=f1`) | `agent_goal_accuracy` otomatis memakai `WithReference` bila `reference` percakapan ada dan `WithoutReference` bila kosong (mencatat `goal_accuracy_mode`); shortcut `--metrics ragas_conversation` |
+
+Shortcut gabungan: `--metrics ragas` (`ragas_turn` + `ragas_conversation`) dan `--metrics all`
+(`ragas` + `passage_recall`, default bila OCR cache tersedia).
+
+- **Akuntansi `scored`, `skipped`, dan `failed` terpisah**: setiap metrik di laporan JSON/Markdown melaporkan `{mean, scored, skipped, failed}`. Seluruh metrik yang diminta lewat `--metrics` — termasuk `topic_adherence(mode=f1)` bila `reference_topics` kosong di seluruh dataset — tetap tampil di laporan dengan `mean: null, scored: 0, skipped: N, failed: 0`.
+- **Agregasi Macro vs Micro**: laporan menyimpan `turn_metrics_macro` (rata-rata per percakapan dulu lalu antar percakapan; menjadi metrik utama di `compare-multiturn` agar setiap percakapan berbobot sama) dan `turn_metrics_micro` (rata-rata atas seluruh turn yang dinilai), ditambah breakdown percakapan (`category`, `topic`, `dataset_version`) dan breakdown turn (`turn_index`, `turn_type`, `answerable`).
+- **Catatan interpretasi slice `answerable: false`**: untuk pertanyaan tidak terjawab (`answerable: false`), **metrik utama keberhasilan abstention adalah `factual_correctness`**, yang selalu memiliki denominator penuh karena `reference` wajib ada. `faithfulness` bukan indikator utama abstention karena secara matematis di RAGAS memerlukan `retrieved_contexts` non-kosong; saat sistem menjawab lewat fallback/`general_chat` dengan 0 konteks, `faithfulness` dicatat sebagai `skipped` (tidak dikirim ke judge agar tidak menghasilkan `NaN` semu). Hal yang sama berlaku bila turn `answerable: true` menghasilkan 0 konteks (`skipped: "No retrieved contexts"`), sementara kegagalan retrieval/jawaban tetap tercermin pada `context_recall`, `passage_recall`, dan `factual_correctness`.
+
+### Contoh Perintah Multi-Turn
+
+```bash
+# Validasi dataset dan lihat statistik + estimasi skip
+uv run ragas-eval validate-multiturn --dataset tests/fixtures/eval/multiturn_sample_v1.jsonl
+
+# Fixture mode deterministik (passage_recall saja, 0 biaya API)
+uv run ragas-eval evaluate-multiturn \
+  --dataset tests/fixtures/eval/multiturn_sample_v1.jsonl \
+  --mode fixture \
+  --fixture tests/fixtures/eval/multiturn_sample_v1.responses.json \
+  --metrics passage_recall --formats all
+
+# Live mode penuh (LangGraph per sesi + RAGAS per-turn & MultiTurnSample)
+uv run ragas-eval evaluate-multiturn \
+  --dataset tests/fixtures/eval/multiturn_sample_v1.jsonl \
+  --mode live --formats all
+
+# Melanjutkan run terhenti atau mengulang turn yang gagal judge tanpa menagih ulang turn selesai
+uv run ragas-eval evaluate-multiturn \
+  --dataset tests/fixtures/eval/multiturn_sample_v1.jsonl \
+  --mode live --resume src/eval/reports/<dataset>/<strategy>/<run>.checkpoint.jsonl
+
+# Sweep & perbandingan lintas strategi retrieval
+uv run ragas-eval sweep-multiturn --dataset tests/fixtures/eval/multiturn_sample_v1.jsonl --formats all
+uv run ragas-eval compare-multiturn report_sim.json report_rrf.json report_reranker.json --formats all
+```
+
+---
+
 ## Environment Variables
 
 | Variable | Default | Keterangan |
@@ -563,7 +647,15 @@ src/eval/
 ├── evaluate.py          # Tiga metrik RAGAS + scoring
 ├── reporting.py         # Tulis laporan JSON/CSV/Markdown
 ├── compare.py           # Perbandingan laporan + sweep strategi
-└── cli.py               # CLI `python -m src.eval`
+├── cli.py               # CLI `python -m src.eval`
+└── multiturn/           # Paket evaluasi multi-turn (per-turn RAG + MultiTurnSample)
+    ├── models.py        # Tipe ConversationSample/TurnSample, metrik & resolver
+    ├── dataset.py       # Validasi ketat JSONL multi-turn & statistik skip
+    ├── pipeline.py      # MultiTurnLivePipeline (LangGraph) & fixture loader (JSON/report/turns.jsonl)
+    ├── checkpoint.py    # Checkpoint per percakapan & --resume parsial
+    ├── evaluate.py      # Scoring per-turn RAG + MultiTurnSample (agent_goal_accuracy, topic_adherence)
+    ├── reporting.py     # Laporan JSON/CSV/Markdown (macro/micro, scored/skipped/failed, breakdowns)
+    └── compare.py       # Perbandingan strategi & sweep multi-turn
 ```
 
 Tes unit ada di `tests/unit/eval/`.

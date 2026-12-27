@@ -55,9 +55,15 @@ async def websocket_endpoint(websocket: WebSocket, thread_id: str):
                 )
                 continue
 
+            preclassified_intent: str | None = None
             if last_event_id is None:
-                guard_result = _guard.validate(message)
-                if not guard_result.safe:
+                history = await chat_service.get_recent_history(thread_id)
+                guard_result = await _guard.avalidate(
+                    message,
+                    history=history,
+                    session_id=thread_id,
+                )
+                if guard_result.action == "reject":
                     await _send_socket_event(
                         websocket,
                         _build_socket_error_event(
@@ -67,6 +73,15 @@ async def websocket_endpoint(websocket: WebSocket, thread_id: str):
                     )
                     continue
                 sanitized_message = guard_result.sanitized or message.strip()
+                if guard_result.action == "refuse":
+                    async for event in chat_service.stream_guardrail_refusal(
+                        reason=guard_result.reason or "out_of_scope",
+                        message=sanitized_message,
+                        thread_id=thread_id,
+                    ):
+                        await _send_socket_event(websocket, event)
+                    continue
+                preclassified_intent = guard_result.intent
             else:
                 sanitized_message = message.strip()
 
@@ -74,6 +89,7 @@ async def websocket_endpoint(websocket: WebSocket, thread_id: str):
                 message=sanitized_message,
                 thread_id=thread_id,
                 last_event_id=last_event_id,
+                intent=preclassified_intent,
             ):
                 await _send_socket_event(websocket, event)
     except WebSocketDisconnect:

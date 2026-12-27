@@ -11,8 +11,9 @@ from langchain_core.messages import AIMessage, SystemMessage
 from src.clients.llm import get_response_llm
 from src.config import get_settings
 from src.guardrails.output_guard import OutputGuard
-from src.services.contracts import InvokableLLM, LLMProvider
-from src.utils.nodes.prompts import GROUNDING_EDITOR_PROMPT, RESPONSE_SYSTEM_PROMPT
+from src.services.contracts import LLMProvider
+from src.utils.nodes.error_handler import safe_error_message
+from src.utils.nodes.prompts import RESPONSE_SYSTEM_PROMPT
 from src.utils.state import AgentState, Citation
 
 logger = logging.getLogger(__name__)
@@ -237,14 +238,10 @@ class CitationBuilder:
             {**chunk, "citation_id": index} for index, chunk in enumerate(valid_chunks, start=1)
         ]
 
-    def build(
-        self,
-        retrieved_chunks: list[dict[str, Any]],
-        limit: int | None = None,
-    ) -> list[Citation]:
-        """Return source citations for the top retrieved chunks."""
+    def build_from_cited(self, cited_chunks: list[dict[str, Any]]) -> list[Citation]:
+        """Return source citations from chunks that already carry citation_id."""
         citations: list[Citation] = []
-        for chunk in self.with_citation_ids(retrieved_chunks, limit):
+        for chunk in cited_chunks:
             source_locations = self._source_locations(chunk)
             origin = str(chunk["origin"]) if chunk.get("origin") else None
             neighbor_of = (
@@ -272,6 +269,14 @@ class CitationBuilder:
 
         return citations
 
+    def build(
+        self,
+        retrieved_chunks: list[dict[str, Any]],
+        limit: int | None = None,
+    ) -> list[Citation]:
+        """Return source citations for the top retrieved chunks."""
+        return self.build_from_cited(self.with_citation_ids(retrieved_chunks, limit))
+
     def _format_ieee(self, citation: Citation) -> str:
         """Format the available citation metadata as an IEEE-style reference."""
         title = citation.title or citation.filename or "Retrieved document"
@@ -298,16 +303,17 @@ class CitationBuilder:
         return [loc for loc in raw if isinstance(loc, dict)]
 
     def _display_page(self, source_locations: list[dict[str, Any]]) -> int | None:
-        """Convert zero-based OCR page indexes into one-based display pages."""
+        """Return the one-based display page from the first source location."""
         if not source_locations:
             return None
         page = source_locations[0].get("page")
-        if page is None:
+        if page is None or isinstance(page, bool):
             return None
         try:
-            return int(page) + 1
+            page_num = int(page)
         except (TypeError, ValueError):
             return None
+        return page_num if page_num >= 1 else None
 
     @classmethod
     def _is_internal_id(cls, value: str) -> bool:
@@ -358,62 +364,6 @@ class CitationBuilder:
         return f"{normalized[: self._SNIPPET_LIMIT].rstrip()}..."
 
 
-class GroundedAnswerEditor:
-    """Remove claims the retrieved excerpts do not directly support."""
-
-    _MAX_EXCERPT_CHARS = 12000
-
-    def __init__(
-        self,
-        llm_provider: LLMProvider = get_response_llm,
-        prompt: str | None = None,
-    ):
-        self._llm_provider = llm_provider
-        self._prompt = prompt or GROUNDING_EDITOR_PROMPT
-        self._llm: InvokableLLM | None = None
-
-    def edit(self, draft: str, excerpts: list[str]) -> str:
-        """Return the draft with unsupported sentences removed or rewritten."""
-        if not draft.strip() or not excerpts:
-            return draft
-        prompt = self._build_prompt(draft, excerpts)
-        try:
-            llm = self._get_llm()
-            if llm is None:
-                return draft
-            response = llm.invoke(prompt)
-        except Exception as exc:
-            logger.warning("Grounding edit failed; returning the draft: %s", exc)
-            return draft
-        edited = str(response.content).strip()
-        return edited or draft
-
-    async def aedit(self, draft: str, excerpts: list[str]) -> str:
-        """Async variant of edit() that avoids blocking the event loop."""
-        if not draft.strip() or not excerpts:
-            return draft
-        prompt = self._build_prompt(draft, excerpts)
-        try:
-            llm = self._get_llm()
-            if llm is None:
-                return draft
-            response = await llm.ainvoke(prompt)
-        except Exception as exc:
-            logger.warning("Grounding edit failed; returning the draft: %s", exc)
-            return draft
-        edited = str(response.content).strip()
-        return edited or draft
-
-    def _build_prompt(self, draft: str, excerpts: list[str]) -> str:
-        text = "\n\n".join(excerpts)[: self._MAX_EXCERPT_CHARS]
-        return self._prompt.replace("{excerpts}", text).replace("{draft}", draft)
-
-    def _get_llm(self) -> InvokableLLM | None:
-        if self._llm is None:
-            self._llm = self._llm_provider()
-        return self._llm
-
-
 class ResponseGenerationService:
     """Generate assistant responses from current workflow state."""
 
@@ -431,37 +381,21 @@ class ResponseGenerationService:
         context_builder: ResponseContextBuilder | None = None,
         citation_builder: CitationBuilder | None = None,
         llm_provider: LLMProvider = get_response_llm,
-        system_prompt: str | None = None,
-        grounding_editor: GroundedAnswerEditor | None = None,
     ):
         self._context_builder = context_builder or ResponseContextBuilder()
         self._citation_builder = citation_builder or CitationBuilder()
         self._llm_provider = llm_provider
-        settings = get_settings()
-        response_prompt_file = settings.RESPONSE_PROMPT_FILE
-        if system_prompt is None and response_prompt_file is not None:
-            system_prompt = response_prompt_file.read_text(encoding="utf-8")
-        self._system_prompt = system_prompt
         self._output_guard = OutputGuard()
         self._llm = None
-        self._editor = grounding_editor
-        if self._editor is None and settings.GROUNDING_EDITOR_ENABLED:
-            editor_prompt_file = settings.GROUNDING_EDITOR_PROMPT_FILE
-            prompt = editor_prompt_file.read_text(encoding="utf-8") if editor_prompt_file else None
-            self._editor = GroundedAnswerEditor(llm_provider=llm_provider, prompt=prompt)
 
     def generate(self, state: AgentState) -> dict[str, Any]:
         """Generate a response update for the workflow state."""
         try:
             cited_chunks = self._citation_builder.with_citation_ids(state.retrieved_chunks)
             context = self._context_builder.build(state, cited_chunks)
-            citations = self._citation_builder.build(cited_chunks)
+            citations = self._citation_builder.build_from_cited(cited_chunks)
             response = self._invoke_response_llm(state, context, cited_chunks)
-            content = str(response.content)
-            if self._editor is not None:
-                excerpts = [str(chunk.get("text") or "") for chunk in cited_chunks]
-                content = self._editor.edit(content, [text for text in excerpts if text])
-            return self._finalize_response(state, content, citations)
+            return self._finalize_response(state, str(response.content), citations)
         except Exception as exc:
             logger.error("Response generation failed: %s", exc)
             return self._error_response(exc)
@@ -471,13 +405,9 @@ class ResponseGenerationService:
         try:
             cited_chunks = self._citation_builder.with_citation_ids(state.retrieved_chunks)
             context = self._context_builder.build(state, cited_chunks)
-            citations = self._citation_builder.build(cited_chunks)
+            citations = self._citation_builder.build_from_cited(cited_chunks)
             response = await self._ainvoke_response_llm(state, context, cited_chunks)
-            content = str(response.content)
-            if self._editor is not None:
-                excerpts = [str(chunk.get("text") or "") for chunk in cited_chunks]
-                content = await self._editor.aedit(content, [text for text in excerpts if text])
-            return self._finalize_response(state, content, citations)
+            return await self._afinalize_response(state, str(response.content), citations)
         except Exception as exc:
             logger.error("Response generation failed: %s", exc)
             return self._error_response(exc)
@@ -493,6 +423,30 @@ class ResponseGenerationService:
             citations=citations,
         )
         response_content = self._output_guard.filter_response(response_content)
+        return self._build_state_update(state, response_content, active_citations)
+
+    async def _afinalize_response(
+        self,
+        state: AgentState,
+        content: str,
+        citations: list[Citation],
+    ) -> dict[str, Any]:
+        response_content, active_citations = self._process_citations(
+            content=content,
+            citations=citations,
+        )
+        response_content = await self._output_guard.afilter_response(
+            response_content,
+            session_id=state.session_id,
+        )
+        return self._build_state_update(state, response_content, active_citations)
+
+    def _build_state_update(
+        self,
+        state: AgentState,
+        response_content: str,
+        active_citations: list[Citation],
+    ) -> dict[str, Any]:
         return {
             "draft_response": response_content,
             "messages": [AIMessage(content=response_content)],
@@ -511,8 +465,7 @@ class ResponseGenerationService:
         }
 
     def _build_llm_messages(self, state: AgentState, context: str) -> list[Any]:
-        prompt = self._system_prompt or RESPONSE_SYSTEM_PROMPT
-        system_msg = SystemMessage(content=prompt.format(context=context))
+        system_msg = SystemMessage(content=RESPONSE_SYSTEM_PROMPT.format(context=context))
         return [system_msg] + list(state.messages[-10:])
 
     def _invoke_response_llm(
@@ -570,9 +523,7 @@ class ResponseGenerationService:
             preview = self._output_guard.mask_pii(top_chunk["text"])[:300]
             return f"Based on available documents, I found: {preview} [{top_chunk['citation_id']}]"
         if state.error:
-            return f"I encountered an issue: {state.error}"
-        if context != "No additional context available.":
-            return f"I can help with that. Current context: {context}"
+            return safe_error_message(state.error)
         return "I can help with academic service questions and indexed academic documents."
 
     def _process_citations(
@@ -595,22 +546,3 @@ class ResponseGenerationService:
             citation.is_cited = citation.id in cited_ids
 
         return cleaned_content, citations
-
-    def _append_citation_footer(
-        self, content: str, citations: list[Citation]
-    ) -> tuple[str, list[Citation]]:
-        """Compatibility method delegating to _process_citations."""
-        return self._process_citations(content, citations)
-
-    def _format_citation_label(self, citation: Citation) -> str:
-        """Format one citation label for human display."""
-        label = citation.filename or citation.title or "Retrieved document"
-
-        section = citation.section
-        if section and not CitationBuilder._is_internal_id(str(section)):
-            label = f"{label} :: {section}"
-
-        if citation.page is not None:
-            label = f"{label} (p. {citation.page})"
-
-        return label

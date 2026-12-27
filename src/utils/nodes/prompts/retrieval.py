@@ -82,10 +82,23 @@ Examples:
 
 These examples illustrate normalization, not mandatory expansions.
 
+Institutional academic abbreviations at FT Unpas (use only these exact expansions; never guess expansions for any other abbreviation):
+- PRS = Perubahan Rencana Studi (Add & Drop)
+- KRS = Kartu Rencana Studi
+- KHS = Kartu Hasil Studi
+- IPS = Indeks Prestasi Semester
+- IPK = Indeks Prestasi Kumulatif
+- CPL = Capaian Pembelajaran Lulusan
+- SKPI = Surat Keterangan Pendamping Ijazah
+- KP = Kerja Praktek
+- TA = Tugas Akhir
+- MBKM = Merdeka Belajar Kampus Merdeka
+- SITU 2.0 = sistem informasi akademik Unpas (keep "SITU 2.0" verbatim)
+
 Additional rules:
 - Prefer terminology likely to appear in official academic documents.
 - Preserve official names, abbreviations, and course codes exactly as provided.
-- Expand an abbreviation only when its meaning is known from the question or conversation.
+- Never guess or invent an expansion for an unfamiliar abbreviation; keep it verbatim if its meaning is not listed above or explicitly stated in the question or conversation.
 - Use synonyms only when they are genuinely relevant to the intended information need.
 - Do not add related concepts merely because they commonly appear alongside the topic.
 - Do not translate or normalize proper names and identifiers in ways that change their meaning.

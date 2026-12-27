@@ -60,17 +60,8 @@ class BM25VectorOperations:
         self._bm25_text_embedder = embedder
         return embedder
 
-    def _build_bm25_vector(self, text: str, *, is_query: bool = False) -> SparseVector | None:
-        """Encode text into a Qdrant-compatible BM25 vector."""
-        if not self._TOKEN_PATTERN.findall(text):
-            return None
-
-        embedder = self._get_bm25_text_embedder()
-        if is_query:
-            embedding = next(embedder.query_embed(query=text), None)
-        else:
-            embedding = next(embedder.embed(documents=[text]), None)
-
+    @staticmethod
+    def _to_sparse_vector(embedding: Any) -> SparseVector | None:
         if embedding is None or len(embedding.indices) == 0:
             return None
 
@@ -86,6 +77,38 @@ class BM25VectorOperations:
         )
 
         return SparseVector(indices=indices, values=values)
+
+    def _build_bm25_vector(self, text: str, *, is_query: bool = False) -> SparseVector | None:
+        """Encode text into a Qdrant-compatible BM25 vector."""
+        if not self._TOKEN_PATTERN.findall(text):
+            return None
+
+        embedder = self._get_bm25_text_embedder()
+        if is_query:
+            embedding = next(embedder.query_embed(query=text), None)
+        else:
+            embedding = next(embedder.embed(documents=[text]), None)
+
+        return self._to_sparse_vector(embedding)
+
+    def _build_bm25_vectors(self, texts: list[str]) -> list[SparseVector | None]:
+        """Encode document texts into Qdrant-compatible BM25 vectors in one batch."""
+        results: list[SparseVector | None] = [None] * len(texts)
+        valid_indices: list[int] = []
+        valid_texts: list[str] = []
+        for idx, text in enumerate(texts):
+            if self._TOKEN_PATTERN.findall(text):
+                valid_indices.append(idx)
+                valid_texts.append(text)
+
+        if not valid_texts:
+            return results
+
+        embedder = self._get_bm25_text_embedder()
+        embeddings = embedder.embed(documents=valid_texts)
+        for idx, embedding in zip(valid_indices, embeddings, strict=True):
+            results[idx] = self._to_sparse_vector(embedding)
+        return results
 
     def _rrf_weight(self, rank: int) -> float:
         """Return the Reciprocal Rank Fusion contribution for a 1-based rank."""

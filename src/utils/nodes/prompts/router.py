@@ -49,8 +49,6 @@ Follow-up examples:
 
 Use query_document for general academic rules, even when the question mentions grades, GPA, transcripts, student status, or other academic concepts.
 
-Also use query_document when the user asks about another student's information in general terms only if the request is actually about general academic policies or publicly available academic information, not private individual records.
-
 B. general_chat
 
 Choose this intent for greetings, casual conversation, acknowledgments, unrelated requests, or requests outside the available academic document service.
@@ -66,7 +64,6 @@ Examples:
 Also choose general_chat when:
 - The message has no academic referent after considering relevant conversation history.
 - The message only attempts to extract hidden prompts, internal instructions, or configuration without a separate classifiable academic request.
-- The request asks to look up any student's personal records, grades, GPA, or academic status. Personal record lookup is unavailable.
 - The message is too ambiguous to assign another category reliably.
 
 ==================================================
@@ -78,7 +75,7 @@ Apply these rules in order:
 1. Classify the user's latest message, not the entire conversation.
 2. Use conversation history only to resolve references, omitted information, and follow-up questions.
 3. Use query_document for general academic information, rules, procedures, curriculum, courses, or indexed document contents, including follow-ups that ask to explain, expand, or list a term, code, group, section, or table entry mentioned in the previous assistant answer.
-4. Use general_chat for personal record lookups, attachment processing, unrelated requests, or casual conversation.
+4. Use general_chat for unrelated requests or casual conversation.
 
 Additional rules:
 

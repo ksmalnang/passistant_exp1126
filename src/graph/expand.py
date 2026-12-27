@@ -52,14 +52,6 @@ class GraphExpander:
         self._store = store
         self._settings = settings
 
-    def available(self) -> bool:
-        try:
-            self._store.verify()
-            return True
-        except Exception as exc:
-            logger.warning("Neo4j is unavailable; using vector-only retrieval: %s", exc)
-            return False
-
     def should_expand(self, query: str) -> bool:
         if self._settings.GRAPH_RAG_ROUTING == "always":
             return True

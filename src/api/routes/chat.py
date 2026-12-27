@@ -29,7 +29,7 @@ from src.api.services import (
     ChatRunNotFoundError,
     chat_service,
 )
-from src.guardrails.input_guard import InputGuard
+from src.guardrails.input_guard import InputGuard, InputGuardResult
 
 _guard = InputGuard()
 
@@ -41,22 +41,12 @@ ERROR_RESPONSES: dict[int | str, dict[str, Any]] = {
 router = APIRouter(tags=["Chat"])
 
 
-def _validate_message(message: str) -> str:
-    result = _guard.validate(message)
-    if not result.safe:
+async def _validate_message(message: str, *, thread_id: str | None = None) -> InputGuardResult:
+    history = await chat_service.get_recent_history(thread_id)
+    result = await _guard.avalidate(message, history=history, session_id=thread_id)
+    if result.action == "reject":
         raise HTTPException(status.HTTP_400_BAD_REQUEST, f"Message rejected: {result.reason}")
-    return result.sanitized or message.strip()
-
-
-async def _chat_input(data: ChatInput) -> ChatInput:
-    """Validate the JSON chat payload with the input guard."""
-    return ChatInput(
-        message=_validate_message(data.message),
-        thread_id=data.thread_id,
-    )
-
-
-ChatInputDep = Annotated[ChatInput, Depends(_chat_input)]
+    return result
 
 
 def _sse(events: AsyncIterator[Any]) -> StreamingResponse:
@@ -87,11 +77,21 @@ def _sse(events: AsyncIterator[Any]) -> StreamingResponse:
         500: {"model": ErrorResponse, "description": "The chat run failed."},
     },
 )
-async def chat(data: ChatInputDep) -> ChatResponse:
+async def chat(data: ChatInput) -> ChatResponse:
     """Chat with the agent using text."""
+    guard_result = await _validate_message(data.message, thread_id=data.thread_id)
+    sanitized = guard_result.sanitized or data.message.strip()
+    if guard_result.action == "refuse":
+        return await chat_service.handle_guardrail_refusal(
+            reason=guard_result.reason or "out_of_scope",
+            message=sanitized,
+            thread_id=data.thread_id,
+        )
     try:
         return await chat_service.handle_chat_message(
-            message=data.message, thread_id=data.thread_id
+            message=sanitized,
+            thread_id=data.thread_id,
+            intent=guard_result.intent,
         )
     except (ChatRunCancelledError, ChatRunConflictError) as exc:
         raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
@@ -114,13 +114,24 @@ async def chat_stream(
     last_event_id = (
         last_event_id_header if last_event_id_header is not None else last_event_id_query
     )
+    preclassified_intent: str | None = None
     if last_event_id is None:
         if not data.message:
             raise HTTPException(
                 status.HTTP_422_UNPROCESSABLE_CONTENT,
                 "Field 'message' is required when starting a new stream.",
             )
-        message = _validate_message(data.message)
+        guard_result = await _validate_message(data.message, thread_id=data.thread_id)
+        message = guard_result.sanitized or data.message.strip()
+        if guard_result.action == "refuse":
+            return _sse(
+                chat_service.stream_guardrail_refusal(
+                    reason=guard_result.reason or "out_of_scope",
+                    message=message,
+                    thread_id=data.thread_id,
+                )
+            )
+        preclassified_intent = guard_result.intent
     else:
         message = (data.message or "").strip()
 
@@ -128,6 +139,7 @@ async def chat_stream(
         message=message,
         thread_id=data.thread_id,
         last_event_id=last_event_id,
+        intent=preclassified_intent,
     )
     return _sse(events)
 

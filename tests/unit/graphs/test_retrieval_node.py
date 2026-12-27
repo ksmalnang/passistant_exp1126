@@ -1,5 +1,6 @@
 """Unit tests for retrieval query preparation."""
 
+import asyncio
 from types import SimpleNamespace
 from typing import Any
 
@@ -253,10 +254,23 @@ async def test_unit_retrieval_confidence_uses_the_rewritten_query() -> None:
 async def test_unit_retrieval_searches_only_rewrite_for_referential_follow_up() -> None:
     """A referential fragment is not sent to the index as its own query."""
     node, retriever, _ = _node("syarat cuti akademik")
+    state = _document_state("kalau yang tadi gimana?")
+    state.resolved_query = "aturan cuti akademik"
 
-    await node.run(_document_state("kalau yang tadi gimana?"))
+    await node.run(state)
 
     assert retriever.searched == [["syarat cuti akademik"]]
+
+
+async def test_unit_retrieval_first_turn_is_never_follow_up() -> None:
+    """A first turn without prior context keeps both original and rewritten queries."""
+    node, retriever, _ = _node("aturan cuti akademik")
+
+    await node.run(_document_state("Halo, saya mau tanya soal aturan cuti kuliah."))
+
+    assert retriever.searched == [
+        ["Halo, saya mau tanya soal aturan cuti kuliah.", "aturan cuti akademik"]
+    ]
 
 
 async def test_unit_retrieval_rewrite_receives_previous_resolved_query() -> None:
@@ -500,9 +514,7 @@ async def test_unit_retrieval_jev_false_keeps_original_and_rewrite() -> None:
 
     await node.run(state)
 
-    assert retriever.searched == [
-        ["kalau yang tadi gimana?", "syarat cuti akademik"]
-    ]
+    assert retriever.searched == [["kalau yang tadi gimana?", "syarat cuti akademik"]]
 
 
 async def test_unit_retrieval_falls_back_to_heuristic_when_jev_is_uncertain() -> None:
@@ -705,9 +717,7 @@ async def test_unit_retrieval_jev_verdict_controls_pinning() -> None:
     )
     node.top_k = 4
     state = _document_state("Apa syarat semester lima?")
-    state.conversation_evidence = [
-        {"chunk_id": "old-1", "text": "old", "final_score": 0.8}
-    ]
+    state.conversation_evidence = [{"chunk_id": "old-1", "text": "old", "final_score": 0.8}]
 
     update = await node.run(state)
 
@@ -917,3 +927,75 @@ async def test_unit_drill_down_follow_up_strips_semester_and_skips_pinning() -> 
     assert all("carried_forward" not in chunk for chunk in update["retrieved_chunks"])
     flat = searched_queries[0]
     assert any("Pilihan II" in q and "Semester" not in q for q in flat), flat
+
+
+async def test_unit_retrieval_whitespace_query_skips_retain_current_chunks() -> None:
+    """Whitespace-only queries exit before launching retain_current_chunks."""
+
+    class _FailOnRetainRetriever(_RecordingRetriever):
+        def __init__(self) -> None:
+            super().__init__()
+            self.retain_calls = 0
+
+        async def retain_current_chunks(self, chunks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            self.retain_calls += 1
+            return chunks
+
+    retriever = _FailOnRetainRetriever()
+    node = RetrievalNode(retriever=retriever, llm_provider=lambda: None)
+    state = _document_state("   \n\t  ")
+    state.conversation_evidence = [{"chunk_id": "old-1", "text": "old"}]
+
+    update = await node.run(state)
+
+    assert retriever.retain_calls == 0
+    assert retriever.searched == []
+    assert update["retrieved_chunks"] == []
+    assert update["requires_retrieval"] is False
+    assert update["response_confidence"] == 0.0
+    assert update["retrieval_warning"] is not None
+
+
+async def test_unit_retrieval_cancels_retain_task_on_empty_or_failed_queries(
+    monkeypatch: Any,
+) -> None:
+    """In-flight retain_current_chunks task is cancelled cleanly when queries are empty or fail."""
+    cancelled_events: list[bool] = []
+    started = asyncio.Event()
+    gate = asyncio.Event()
+
+    class _BlockingRetainRetriever(_RecordingRetriever):
+        async def retain_current_chunks(self, chunks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            started.set()
+            try:
+                await gate.wait()
+            except asyncio.CancelledError:
+                cancelled_events.append(True)
+                raise
+            return chunks
+
+    node = RetrievalNode(retriever=_BlockingRetainRetriever(), llm_provider=lambda: None)
+    state = _document_state("pertanyaan valid")
+    state.conversation_evidence = [{"chunk_id": "old-1", "text": "old"}]
+
+    async def empty_queries(*args: Any, **kwargs: Any) -> list[str]:
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+        return []
+
+    monkeypatch.setattr(node, "_build_queries", empty_queries)
+    empty_update = await node.run(state)
+    assert empty_update["retrieved_chunks"] == []
+    assert empty_update["requires_retrieval"] is False
+    assert cancelled_events == [True]
+
+    cancelled_events.clear()
+    started.clear()
+
+    async def failing_queries(*args: Any, **kwargs: Any) -> list[str]:
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+        raise RuntimeError("query prep failed")
+
+    monkeypatch.setattr(node, "_build_queries", failing_queries)
+    error_update = await node.run(state)
+    assert "error" in error_update
+    assert cancelled_events == [True]

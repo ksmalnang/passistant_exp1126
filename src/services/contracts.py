@@ -187,6 +187,10 @@ class SessionManager(Protocol):
         """Return an existing agent or create a new one."""
         ...
 
+    def get(self, thread_id: str) -> ChatAgent | None:
+        """Return an existing agent without creating one, or None."""
+        ...
+
     def contains(self, thread_id: str) -> bool:
         """Whether a session is currently registered."""
         ...

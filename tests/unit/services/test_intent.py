@@ -260,3 +260,29 @@ def test_unit_006_intent_classifier_defaults_to_non_reasoning_rewrite_client() -
 
     classifier = IntentClassifier()
     assert classifier._llm_provider is get_rewrite_llm
+
+
+async def test_unit_006_router_instructions_omit_retired_personal_record_rule() -> None:
+    """Neither Jev instructions nor the LLM router fallback carry retired personal-record routing."""
+    from src.clients.decision import ChoiceAnswer
+    from src.utils.nodes.prompts import ROUTER_INTENT_PROMPT
+
+    seen_instructions: list[str] = []
+
+    class _CapturingDecisionClient:
+        async def ask_choice(self, *args: Any, **kwargs: Any) -> ChoiceAnswer:
+            seen_instructions.append(str(kwargs.get("instructions") or ""))
+            return ChoiceAnswer(
+                choice="general_chat",
+                confidence=0.9,
+                probabilities={"general_chat": 0.9},
+            )
+
+    classifier = IntentClassifier(
+        llm_provider=FakeLLMProvider(), decision_client=_CapturingDecisionClient()
+    )
+    await classifier.classify("halo")
+
+    assert len(seen_instructions) == 1
+    assert "personal record" not in seen_instructions[0].lower()
+    assert "personal record" not in ROUTER_INTENT_PROMPT.lower()

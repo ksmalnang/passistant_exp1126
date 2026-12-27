@@ -62,15 +62,18 @@ def test_unit_context_vars_and_filter() -> None:
 
 
 def test_unit_console_formatter_plain() -> None:
-    """ConsoleFormatter renders clean plaintext without ANSI escape codes."""
+    """ConsoleFormatter aligns level to 8 chars and indents extra fields below message."""
     formatter = ConsoleFormatter(use_colors=False)
     record = _make_record("User query processed")
     record._context_data = {"session_id": "sess-xyz"}  # type: ignore[attr-defined]
+    record.event = "chat_turn"  # type: ignore[attr-defined]
 
     formatted = formatter.format(record)
-    assert "[INFO ]" in formatted
-    assert "[test.logger]: User query processed" in formatted
-    assert "[session_id=sess-xyz]" in formatted
+    lines = formatted.splitlines()
+    assert "[INFO    ]" in lines[0]
+    assert "[test.logger]: User query processed" in lines[0]
+    assert "    session_id: sess-xyz" in lines[1:]
+    assert "    event: chat_turn" in lines[1:]
     assert "\033[" not in formatted
 
 
@@ -101,26 +104,28 @@ def test_unit_console_formatter_exception() -> None:
 
 
 def test_unit_json_formatter() -> None:
-    """JSONFormatter renders valid single-line JSON records with metadata."""
+    """JSONFormatter promotes context to top-level without a duplicate context dict."""
     formatter = JSONFormatter(environment="test-env")
-    record = _make_record("Structured message")
+    record = _make_record("Pesan terstruktur: halo")
     record._context_data = {"request_id": "req-999"}  # type: ignore[attr-defined]
 
     formatted = formatter.format(record)
+    assert "Pesan terstruktur: halo" in formatted
     data = json.loads(formatted)
 
     assert data["level"] == "INFO"
     assert data["logger"] == "test.logger"
-    assert data["message"] == "Structured message"
+    assert data["message"] == "Pesan terstruktur: halo"
     assert data["environment"] == "test-env"
-    assert data["context"] == {"request_id": "req-999"}
+    assert data["request_id"] == "req-999"
+    assert "context" not in data
     assert "timestamp" in data
     assert "line" in data
     assert "module" in data
 
 
 def test_unit_json_formatter_exception() -> None:
-    """JSONFormatter captures exception details in the exception key."""
+    """JSONFormatter records exception details in error without a duplicate exception key."""
     formatter = JSONFormatter()
     try:
         raise RuntimeError("Failure in task")
@@ -130,7 +135,10 @@ def test_unit_json_formatter_exception() -> None:
         record = _make_record("Failed", level=logging.ERROR, exc_info=sys.exc_info())
 
     data = json.loads(formatter.format(record))
-    assert "RuntimeError: Failure in task" in data["exception"]
+    assert "exception" not in data
+    assert data["error"]["type"] == "RuntimeError"
+    assert data["error"]["message"] == "Failure in task"
+    assert "RuntimeError: Failure in task" in data["error"]["stack"]
 
 
 def test_unit_json_formatter_structured_error_and_correlation() -> None:
@@ -209,11 +217,12 @@ def test_unit_build_logging_config_modes() -> None:
     config_json = build_logging_config(settings_json)  # type: ignore[arg-type]
     assert config_json["handlers"]["default"]["formatter"] == "json"
     assert config_json["loggers"]["httpx"]["level"] == "DEBUG"
+    assert config_json["loggers"]["uvicorn.access"]["level"] == "WARNING"
 
     settings_file = SimpleNamespace(
         LOG_FORMAT="rfc5424",
         LOG_LEVEL="INFO",
-        LOG_FILE="data/test_logs/app.log",
+        LOG_FILE="data/test_logs/app.jsonl",
         DEBUG=False,
         APP_ENV="test",
         LOG_APP_NAME="app",
@@ -223,6 +232,19 @@ def test_unit_build_logging_config_modes() -> None:
     assert config_file["handlers"]["default"]["formatter"] == "rfc5424"
     assert "file" in config_file["handlers"]
     assert config_file["handlers"]["file"]["class"] == "logging.handlers.RotatingFileHandler"
+    assert config_file["handlers"]["file"]["formatter"] == "json"
+
+    settings_blank_file = SimpleNamespace(
+        LOG_FORMAT="console",
+        LOG_LEVEL="INFO",
+        LOG_FILE="   ",
+        DEBUG=False,
+        APP_ENV="test",
+        LOG_APP_NAME="app",
+        LOG_SYSLOG_FACILITY=16,
+    )
+    config_blank = build_logging_config(settings_blank_file)  # type: ignore[arg-type]
+    assert "file" not in config_blank["handlers"]
 
 
 def test_unit_configure_logging_integration() -> None:
@@ -240,3 +262,52 @@ def test_unit_configure_logging_integration() -> None:
     root_logger = logging.getLogger()
     assert root_logger.level == logging.INFO
     assert len(root_logger.handlers) > 0
+
+
+def test_unit_uvicorn_color_message_is_filtered() -> None:
+    """Uvicorn's internal color_message attribute does not leak into console or JSON output."""
+    record = _make_record("Uvicorn running on http://0.0.0.0:8000", name="uvicorn.error")
+    record.color_message = "Uvicorn running on \033[1m%s\033[0m"  # type: ignore[attr-defined]
+
+    console_out = ConsoleFormatter(use_colors=False).format(record)
+    assert "color_message" not in console_out
+    assert "\033[" not in console_out
+
+    json_out = JSONFormatter().format(record)
+    data = json.loads(json_out)
+    assert "color_message" not in data
+    assert "\033[" not in json_out
+
+
+def test_unit_json_formatter_protects_reserved_fields() -> None:
+    """Colliding extra keys are prefixed with extra_ instead of overwriting core JSON fields."""
+    formatter = JSONFormatter(environment="production", service="passistant", version="1.0.0")
+    record = _make_record("Core message")
+    record.service = "qdrant"  # type: ignore[attr-defined]
+    record.level = "CUSTOM"  # type: ignore[attr-defined]
+    record.timestamp = "1999-01-01"  # type: ignore[attr-defined]
+    record.error = "raw-error"  # type: ignore[attr-defined]
+    record.component = "retriever"  # type: ignore[attr-defined]
+
+    data = json.loads(formatter.format(record))
+    assert data["service"] == "passistant"
+    assert data["level"] == "INFO"
+    assert data["timestamp"] != "1999-01-01"
+    assert "error" not in data
+    assert data["extra_service"] == "qdrant"
+    assert data["extra_level"] == "CUSTOM"
+    assert data["extra_timestamp"] == "1999-01-01"
+    assert data["extra_error"] == "raw-error"
+    assert data["component"] == "retriever"
+
+
+def test_unit_stack_info_in_json_only() -> None:
+    """stack_info is captured in JSON output and omitted from console output."""
+    record = _make_record("Trace point")
+    record.stack_info = 'Stack (most recent call last):\n  File "app.py", line 10'
+
+    console_out = ConsoleFormatter(use_colors=False).format(record)
+    assert "Stack (most recent call last):" not in console_out
+
+    data = json.loads(JSONFormatter().format(record))
+    assert data["stack_info"] == 'Stack (most recent call last):\n  File "app.py", line 10'

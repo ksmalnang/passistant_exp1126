@@ -23,7 +23,27 @@ _LOG_CONTEXT: ContextVar[dict[str, Any] | None] = ContextVar("log_context", defa
 # Everything a LogRecord carries by default; anything else was attached by the
 # caller (``extra=``) or by ContextFilter, and belongs in the structured payload.
 _LOG_RECORD_ATTRS = frozenset(logging.LogRecord("", 0, "", 0, "", (), None).__dict__)
-_STANDARD_RECORD_ATTRS = _LOG_RECORD_ATTRS | {"message", "asctime", "_context_data"}
+_STANDARD_RECORD_ATTRS = _LOG_RECORD_ATTRS | {
+    "message",
+    "asctime",
+    "_context_data",
+    "color_message",  # Uvicorn internal ANSI-formatted message template
+}
+_RESERVED_JSON_FIELDS = frozenset(
+    {
+        "timestamp",
+        "level",
+        "logger",
+        "message",
+        "service",
+        "environment",
+        "version",
+        "module",
+        "line",
+        "error",
+        "stack_info",
+    }
+)
 
 
 def _structured_fields(record: logging.LogRecord) -> dict[str, Any]:
@@ -97,15 +117,11 @@ class ConsoleFormatter(logging.Formatter):
         timestamp_str = datetime.fromtimestamp(record.created).strftime(
             "%Y-%m-%d %H:%M:%S"
         )
-        levelname = record.levelname.ljust(5)
+        levelname = record.levelname.ljust(8)
 
         # Contextual tags (e.g. session_id, request_id) and caller fields
         ctx: dict[str, Any] = getattr(record, "_context_data", {})
         fields = {**ctx, **_structured_fields(record)}
-        ctx_str = ""
-        if fields:
-            pairs = " ".join(f"{k}={v}" for k, v in fields.items())
-            ctx_str = f" [{pairs}]"
 
         message = record.getMessage()
 
@@ -118,10 +134,15 @@ class ConsoleFormatter(logging.Formatter):
                 f"{color}[{levelname}]{reset} "
                 f"{dim}[{record.name}]{reset}: "
                 f"{message}"
-                f"{dim}{ctx_str}{reset}"
             )
+            if fields:
+                details = "\n".join(f"    {dim}{k}: {v}{reset}" for k, v in fields.items())
+                formatted = f"{formatted}\n{details}"
         else:
-            formatted = f"{timestamp_str} [{levelname}] [{record.name}]: {message}{ctx_str}"
+            formatted = f"{timestamp_str} [{levelname}] [{record.name}]: {message}"
+            if fields:
+                details = "\n".join(f"    {k}: {v}" for k, v in fields.items())
+                formatted = f"{formatted}\n{details}"
 
         if record.exc_info:
             exception_text = self.formatException(record.exc_info)
@@ -163,24 +184,26 @@ class JSONFormatter(logging.Formatter):
             "line": record.lineno,
         }
 
-        # Correlation ids, event name, duration and any other caller field
-        payload.update(_structured_fields(record))
-
+        # Promote correlation ids, contextvars, event name, duration, and caller fields once
+        # without allowing caller fields to overwrite reserved core schema keys.
         ctx: dict[str, Any] = getattr(record, "_context_data", {})
-        if ctx:
-            payload["context"] = ctx
+        for key, value in {**ctx, **_structured_fields(record)}.items():
+            target_key = f"extra_{key}" if key in _RESERVED_JSON_FIELDS else key
+            payload[target_key] = value
 
-        if record.exc_info:
+        if record.exc_info and record.exc_info[0] is not None:
             exception_text = self.formatException(record.exc_info)
             if exception_text:
-                payload["exception"] = exception_text
                 payload["error"] = {
                     "type": type(record.exc_info[1]).__name__,
                     "message": str(record.exc_info[1]),
                     "stack": exception_text,
                 }
 
-        return json.dumps(payload, default=str)
+        if record.stack_info:
+            payload["stack_info"] = self.formatStack(record.stack_info)
+
+        return json.dumps(payload, default=str, ensure_ascii=False)
 
 
 class RFC5424Formatter(logging.Formatter):
@@ -301,9 +324,6 @@ def build_logging_config(settings: Settings | None = None) -> dict[str, Any]:
     """Build a dictConfig payload for application logging."""
     resolved = settings or get_settings()
     log_format = getattr(resolved, "LOG_FORMAT", "console")
-    is_debug = bool(getattr(resolved, "DEBUG", False)) or (
-        resolved.LOG_LEVEL.upper() == "DEBUG"
-    )
 
     formatters: dict[str, Any] = {
         "console": {
@@ -336,15 +356,17 @@ def build_logging_config(settings: Settings | None = None) -> dict[str, Any]:
 
     active_handlers = ["default"]
 
-    # Optional rotating file handler
+    # Optional rotating JSONL file handler (always uses clean JSON without ANSI codes)
     log_file = getattr(resolved, "LOG_FILE", None)
+    if isinstance(log_file, str):
+        log_file = log_file.strip() or None
     if log_file:
         file_path = Path(log_file)
         file_path.parent.mkdir(parents=True, exist_ok=True)
         handlers["file"] = {
             "class": "logging.handlers.RotatingFileHandler",
             "filename": str(file_path),
-            "formatter": selected_formatter,
+            "formatter": "json",
             "filters": ["context_filter"],
             "maxBytes": 10 * 1024 * 1024,  # 10 MB
             "backupCount": 5,
@@ -383,7 +405,7 @@ def build_logging_config(settings: Settings | None = None) -> dict[str, Any]:
                 "propagate": False,
             },
             "uvicorn.access": {
-                "level": "INFO" if is_debug else "WARNING",
+                "level": "WARNING",
                 "handlers": active_handlers,
                 "propagate": False,
             },

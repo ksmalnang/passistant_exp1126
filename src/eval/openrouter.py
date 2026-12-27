@@ -116,6 +116,24 @@ class Usage:
             self.completion_tokens += completion
             self.total_tokens += total or prompt + completion
 
+    def record_decision(
+        self,
+        *,
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+        cost: float = 0.0,
+        calls: int = 1,
+    ) -> None:
+        """Account for token usage, cost, and request count from the Jev Decisions API."""
+        prompt = int(input_tokens or 0)
+        completion = int(output_tokens or 0)
+        with self._lock:
+            self.chat_requests += max(int(calls), 0)
+            self.prompt_tokens += prompt
+            self.completion_tokens += completion
+            self.total_tokens += prompt + completion
+            self.cost_usd += float(cost or 0.0)
+
     def _record_tokens(self, usage: Any) -> None:
         self.prompt_tokens += int(getattr(usage, "prompt_tokens", 0) or 0)
         self.completion_tokens += int(getattr(usage, "completion_tokens", 0) or 0)

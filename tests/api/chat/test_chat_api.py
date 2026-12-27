@@ -118,10 +118,11 @@ async def test_api_10_chat_masks_pii_and_system_prompt_leaks(
     chat_backend: ChatBackend,
     valid_academic_message: str,
 ) -> None:
-    """The visible answer never exposes raw PII or leaked system-prompt text."""
+    """The visible answer redacts personal email/NIM, keeps phone numbers, and blocks leaks."""
     email = "budi.santoso@example.com"
     nim = "163.4001.001"
-    pii_draft = f"Kontak pembimbing: {email}, NIM {nim}, telepon 081234567890."
+    unpas_nim = "213040999"
+    pii_draft = f"Kontak pembimbing: {email}, NIM {nim} / {unpas_nim}, telepon 081234567890."
 
     chat_backend.agent_factory = lambda thread_id: LlmBackedChatAgent(
         FakeLLM(pii_draft), session_id=thread_id or "llm-thread-pii"
@@ -131,7 +132,8 @@ async def test_api_10_chat_masks_pii_and_system_prompt_leaks(
     assert pii_response.status_code == 200
     assert email not in pii_response.text
     assert nim not in pii_response.text
-    assert "081234567890" not in pii_response.text
+    assert unpas_nim not in pii_response.text
+    assert "081234567890" in pii_response.text
     assert pii_response.json()["response"] != pii_draft
 
     leak_draft = (
@@ -147,6 +149,100 @@ async def test_api_10_chat_masks_pii_and_system_prompt_leaks(
     assert leak_draft not in leak_response.text
     assert "internal-configuration-secret" not in leak_response.text
     assert "tidak bisa menjawab" in leak_body["response"]
+
+
+async def test_api_guardrail_refusal_returns_short_reply_without_running_rag(
+    api_client: httpx.AsyncClient,
+    chat_backend: ChatBackend,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Out-of-scope Jev verdicts return a <=200-char refusal on /chat and /chat/stream."""
+    from src.api.routes import chat as chat_route
+    from src.guardrails.input_guard import InputGuard
+    from src.guardrails.refusal import MAX_REFUSAL_CHARS
+    from tests.doubles import FakeDecisionClient
+    from tests.helpers import parse_sse_frames
+
+    monkeypatch.setattr(
+        chat_route,
+        "_guard",
+        InputGuard(decision_client=FakeDecisionClient(noul_by_question={"out_of_scope": 0.95})),
+    )
+
+    chat_resp = await api_client.post("/chat", json=make_chat_payload("Kasih resep nasi goreng"))
+    assert chat_resp.status_code == 200
+    body = chat_resp.json()
+    assert body["intent"] == "general_chat"
+    assert body["citations"] == []
+    assert 0 < len(body["response"]) <= MAX_REFUSAL_CHARS
+    assert chat_backend.agents == []
+
+    stream_resp = await api_client.post(
+        "/chat/stream", json=make_chat_payload("Kasih resep nasi goreng")
+    )
+    assert stream_resp.status_code == 200
+    frames = parse_sse_frames(stream_resp.text)
+    assert [frame["event"] for frame in frames] == ["run.started", "message.delta", "run.completed"]
+    assert 0 < len(frames[-1]["data"]["response"]) <= MAX_REFUSAL_CHARS
+    assert chat_backend.agents == []
+
+
+async def test_api_unified_jev_guard_and_routing_uses_single_jev_call_with_history(
+    api_client: httpx.AsyncClient,
+    chat_backend: ChatBackend,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unified InputGuard classifies safety + intent in one Jev call and skips RouterNode Jev."""
+    from types import SimpleNamespace
+
+    from langchain_core.language_models.fake_chat_models import FakeListChatModel
+
+    from src.agent import PASsistantAgent
+    from src.api.routes import chat as chat_route
+    from src.graphs.workflow import WorkflowNodes, compile_app
+    from src.guardrails.input_guard import InputGuard
+    from src.services.intent import IntentClassifier
+    from src.services.response_generation import ResponseGenerationService
+    from src.utils.nodes import ErrorHandlerNode, ResponseNode, RouterNode
+    from tests.doubles import FakeDecisionClient
+
+    guard_jev = FakeDecisionClient(choice="general_chat", confidence=0.92)
+    router_jev = FakeDecisionClient(choice="query_document", confidence=0.99)
+    monkeypatch.setattr(chat_route, "_guard", InputGuard(decision_client=guard_jev))
+
+    async def unused_retrieve(_state):
+        raise AssertionError("general_chat should not invoke retrieval")
+
+    service = ResponseGenerationService(
+        llm_provider=lambda: FakeListChatModel(
+            responses=["Halo! Ada yang bisa dibantu?", "Tentu, silakan sebutkan detailnya."]
+        )
+    )
+    nodes = WorkflowNodes(
+        router=RouterNode(classifier=IntentClassifier(decision_client=router_jev)),
+        retrieval=SimpleNamespace(run=unused_retrieve),
+        response=ResponseNode(service=service),
+        error_handler=ErrorHandlerNode(),
+    )
+    chat_backend.agent_factory = lambda thread_id: PASsistantAgent(
+        thread_id,
+        app_factory=lambda checkpointer: compile_app(checkpointer=checkpointer, nodes=nodes),
+    )
+
+    thread_id = "unified-jev-thread"
+    first = await api_client.post("/chat", json=make_chat_payload("Halo!", thread_id=thread_id))
+    assert first.status_code == 200
+    assert first.json()["intent"] == "general_chat"
+    assert guard_jev.calls == 1
+    assert router_jev.calls == 0
+
+    second = await api_client.post(
+        "/chat", json=make_chat_payload("Terima kasih ya", thread_id=thread_id)
+    )
+    assert second.status_code == 200
+    assert guard_jev.calls == 2
+    assert router_jev.calls == 0
+    assert "Halo!" in guard_jev.states[1]["conversation"]
 
 
 async def test_api_11_chat_exposes_citation_origin_and_neighbor_of(

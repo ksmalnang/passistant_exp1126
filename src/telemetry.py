@@ -26,6 +26,7 @@ class RunTelemetry:
     first_token_at: float | None = None
     stages: dict[str, int] = field(default_factory=dict)
     tokens: dict[str, dict[str, float]] = field(default_factory=dict)
+    call_counts: dict[str, int] = field(default_factory=dict)
     _stage_started_at: float = field(default=0.0, init=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -62,6 +63,7 @@ class RunTelemetry:
         totals["output"] += output_tokens
         totals["total"] += input_tokens + output_tokens
         totals["cost"] += cost
+        self.call_counts[model] = self.call_counts.get(model, 0) + 1
 
     def summary(self) -> dict[str, Any]:
         """Fold in the LLM callback and return the run-summary fields.

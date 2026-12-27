@@ -168,10 +168,10 @@ All vectors and metadata are upserted into Qdrant as individual points.
 
 ### Cache Invalidation
 
-Indexing and deletion advance the search cache revision and clear existing
-search keys. A lookup started under an older revision can only write to that
-revision's keys. Requests bypass the search cache when Redis cannot read its
-revision. Mutations also remove cache entries scoped to the document ID.
+Indexing, deletion, and chunk mutations advance the search cache revision and
+clear existing `search:` keys via `invalidate_search_cache`. A lookup started
+under an older revision can only write to that revision's keys. Requests bypass
+the search cache when Redis cannot read its revision.
 
 The same invalidation runs when a document is deleted
 (`DELETE /documents?filename=...`), which also removes the OCR cache

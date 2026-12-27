@@ -49,6 +49,7 @@ Thumbs.db
 
 # Logs
 *.log
+data/logs/
 
 # Local databases
 *.db

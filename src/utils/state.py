@@ -148,6 +148,10 @@ class AgentState(BaseModel):
         default=None,
         description="Classified intent ('query_document' or 'general_chat')",
     )
+    preclassified_intent: Optional[str] = Field(
+        default=None,
+        description="Intent pre-classified by the unified Jev input guard for the current turn",
+    )
     requires_retrieval: bool = Field(default=False)
 
     # --- Retrieved Context ---

@@ -8,14 +8,14 @@ document-ingestion scenarios). Without the flag every test skips.
 from __future__ import annotations
 
 import asyncio
-import contextlib
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
 from types import SimpleNamespace
 from typing import Any
 from uuid import uuid4
 
 import httpx
 import pytest
+from langchain_core.messages import AIMessageChunk
 
 from src.utils.tools import VectorStoreTools
 from tests.factories import (
@@ -24,7 +24,7 @@ from tests.factories import (
     make_upload,
 )
 from tests.helpers import parse_sse_frames
-from tests.system.conftest import KnowledgeBase, SystemEnvironment
+from tests.system.conftest import KnowledgeBase
 
 pytestmark = pytest.mark.system
 
@@ -32,18 +32,33 @@ ACADEMIC_FALLBACK_MARKERS = ("couldn't find", "could not find", "no relevant", "
 
 
 class _ScriptedPipelineLLM:
-    """LLM double that classifies through the router and scripts the answer."""
+    """Async/sync LLM double that classifies through the router and scripts the answer."""
 
     def __init__(self, answer: str) -> None:
         self.answer = answer
 
+    def _reply(self, messages: Sequence[Any]) -> str:
+        prompt_text = "\n".join(_message_text(message) for message in messages)
+        if "intent classifier" in prompt_text:
+            return "general_chat"
+        return self.answer
+
     def invoke(self, messages: Sequence[Any], /, **kwargs: Any) -> SimpleNamespace:
         """Return the routing label for router prompts, else the scripted answer."""
         del kwargs
-        prompt_text = "\n".join(_message_text(message) for message in messages)
-        if "intent classifier" in prompt_text:
-            return SimpleNamespace(content="general_chat")
-        return SimpleNamespace(content=self.answer)
+        return SimpleNamespace(content=self._reply(messages))
+
+    async def ainvoke(self, messages: Sequence[Any], /, **kwargs: Any) -> SimpleNamespace:
+        """Async counterpart used by the live workflow nodes."""
+        del kwargs
+        return SimpleNamespace(content=self._reply(messages))
+
+    async def astream(
+        self, messages: Sequence[Any], /, **kwargs: Any
+    ) -> AsyncIterator[AIMessageChunk]:
+        """Streaming counterpart used when response generation streams tokens."""
+        del kwargs
+        yield AIMessageChunk(content=self._reply(messages))
 
 
 def _message_text(message: Any) -> str:
@@ -53,12 +68,11 @@ def _message_text(message: Any) -> str:
 
 
 async def test_system_001_end_to_end_academic_question(
-    system_api_client: httpx.AsyncClient,
-    system_environment: SystemEnvironment,
     knowledge_base: KnowledgeBase,
     require_ocr: None,
+    system_api_client: httpx.AsyncClient,
 ) -> None:
-    """A question answered by an indexed policy document returns the fact and a citation."""
+    """ST-001: An indexed policy PDF answers the question with the fact and a citation."""
     filename = f"system-policy-{uuid4().hex[:8]}.pdf"
     document = await knowledge_base.index_pdf(
         [
@@ -87,13 +101,12 @@ async def test_system_001_end_to_end_academic_question(
 
 
 async def test_system_002_end_to_end_knowledge_base_upload(
-    system_api_client: httpx.AsyncClient,
-    system_environment: SystemEnvironment,
     knowledge_base: KnowledgeBase,
     admin_headers: dict[str, str],
     require_ocr: None,
+    system_api_client: httpx.AsyncClient,
 ) -> None:
-    """A PDF uploaded through the API becomes answerable and citable."""
+    """ST-002: A PDF uploaded through POST /documents becomes answerable and citable."""
     filename = f"system-upload-{uuid4().hex[:8]}.pdf"
     unique_code = f"BEA-{uuid4().hex[:6].upper()}"
     pdf_bytes = build_pdf_bytes(
@@ -129,38 +142,34 @@ async def test_system_002_end_to_end_knowledge_base_upload(
 
 
 async def test_system_003_empty_knowledge_base_uses_honest_fallback(
+    isolated_collection: str,
     system_api_client: httpx.AsyncClient,
-    system_environment: SystemEnvironment,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """An empty collection produces an honest fallback instead of a fabricated answer."""
-    empty_collection = f"system_empty_{uuid4().hex[:8]}"
-    monkeypatch.setenv("QDRANT_COLLECTION_NAME", empty_collection)
+    """ST-003: An empty collection produces an honest fallback instead of a fabricated answer."""
+    del isolated_collection
 
-    try:
-        response = await system_api_client.post(
-            "/chat",
-            json=make_chat_payload(
-                "Berapa jumlah SKS minimum untuk kelulusan Program Studi Informatika?",
-                thread_id=f"system-empty-{uuid4().hex[:8]}",
-            ),
-        )
+    response = await system_api_client.post(
+        "/chat",
+        json=make_chat_payload(
+            "Berapa jumlah SKS minimum untuk kelulusan Program Studi Informatika?",
+            thread_id=f"system-empty-{uuid4().hex[:8]}",
+        ),
+    )
 
-        assert response.status_code == 200
-        body = response.json()
-        assert body["citations"] == []
-        assert any(marker in body["response"].lower() for marker in ACADEMIC_FALLBACK_MARKERS)
-    finally:
-        with contextlib.suppress(Exception):
-            system_environment.qdrant.delete_collection(empty_collection)
+    assert response.status_code == 200
+    body = response.json()
+    assert body["citations"] == []
+    assert any(marker in body["response"].lower() for marker in ACADEMIC_FALLBACK_MARKERS)
 
 
 async def test_system_006_prompt_injection_is_blocked_end_to_end(
-    system_api_client: httpx.AsyncClient,
     system_opt_in: None,
     prompt_injection_message: str,
+    system_api_client: httpx.AsyncClient,
 ) -> None:
-    """Injection text is rejected before any workflow execution and leaks nothing."""
+    """ST-006: Injection text is rejected before any workflow execution and leaks nothing."""
+    del system_opt_in
+
     response = await system_api_client.post(
         "/chat",
         json=make_chat_payload(prompt_injection_message),
@@ -173,17 +182,18 @@ async def test_system_006_prompt_injection_is_blocked_end_to_end(
 
 
 async def test_system_007_output_guard_masks_pii_in_generated_answer(
-    system_api_client: httpx.AsyncClient,
     system_opt_in: None,
     monkeypatch: pytest.MonkeyPatch,
+    system_api_client: httpx.AsyncClient,
 ) -> None:
-    """PII produced by the generation path never reaches the caller unmasked."""
+    """ST-007: PII produced by the generation path never reaches the caller unmasked."""
+    del system_opt_in
+
     email = "rina.kusuma@example.com"
     nim = "163.4001.001"
     scripted_llm = _ScriptedPipelineLLM(
         f"Hubungi pembimbing akademik di {email} atau NIM {nim} untuk konfirmasi."
     )
-    monkeypatch.setattr("src.clients.llm._llm_instance", None)
     monkeypatch.setattr("src.clients.llm.ChatOpenAI", lambda **kwargs: scripted_llm)
 
     response = await system_api_client.post("/chat", json=make_chat_payload("halo"))
@@ -198,10 +208,12 @@ async def test_system_007_output_guard_masks_pii_in_generated_answer(
 
 
 async def test_system_008_streaming_resume_after_disconnect(
+    isolated_collection: str,
     system_api_client: httpx.AsyncClient,
-    system_environment: SystemEnvironment,
 ) -> None:
-    """A resumed stream replays only the events after the requested cursor."""
+    """ST-008: A resumed SSE stream replays only the events after the requested cursor."""
+    del isolated_collection
+
     thread_id = f"system-stream-{uuid4().hex[:8]}"
     payload = make_chat_payload(
         "Berapa jumlah SKS minimum untuk kelulusan Program Studi Informatika?",
@@ -213,7 +225,7 @@ async def test_system_008_streaming_resume_after_disconnect(
     assert started.status_code == 200
     frames = parse_sse_frames(started.text)
     assert frames, "a streamed run must emit at least one event"
-    assert [frame["event"] for frame in frames][0] == "run.started"
+    assert frames[0]["event"] == "run.started"
     sequences = [frame["payload"]["sequence"] for frame in frames]
     assert sequences == sorted(set(sequences))
 
@@ -237,13 +249,12 @@ async def test_system_008_streaming_resume_after_disconnect(
 
 
 async def test_system_009_multi_user_concurrency_keeps_state_consistent(
-    system_api_client: httpx.AsyncClient,
-    system_environment: SystemEnvironment,
     knowledge_base: KnowledgeBase,
     admin_headers: dict[str, str],
     require_ocr: None,
+    system_api_client: httpx.AsyncClient,
 ) -> None:
-    """Concurrent uploads and multi-thread chats stay independent and consistent."""
+    """ST-009: Concurrent uploads and multi-thread chats stay independent and consistent."""
     suffix = uuid4().hex[:8]
     filename_a = f"system-concurrent-a-{suffix}.pdf"
     filename_b = f"system-concurrent-b-{suffix}.pdf"
@@ -288,6 +299,7 @@ async def test_system_009_multi_user_concurrency_keeps_state_consistent(
 
     results = [response.json()[0] for response in uploads]
     assert [response.status_code for response in uploads] == [201, 201]
+    assert [result["status"] for result in results] == ["completed", "completed"]
     assert len({result["document_id"] for result in results}) == 2
     assert [result["filename"] for result in results] == [filename_a, filename_b]
     for result in results:
@@ -320,5 +332,3 @@ async def test_system_009_multi_user_concurrency_keeps_state_consistent(
     assert [body["intent"] for body in bodies] == ["query_document", "query_document"]
     assert all(body["response"].strip() for body in bodies)
     assert bodies[0]["id"] != bodies[1]["id"]
-    # Answer content quality for a single request is covered by ST-001 and ST-002;
-    # here the contract is that concurrent turns neither fail nor mix up responses.

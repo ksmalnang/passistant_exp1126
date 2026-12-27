@@ -41,6 +41,21 @@ from src.eval.models import (
     resolve_output_dir,
     resolve_output_formats,
 )
+from src.eval.multiturn.compare import (
+    build_multiturn_comparison,
+    load_multiturn_reports,
+    render_multiturn_comparison_markdown,
+    sweep_multiturn_strategies,
+    write_multiturn_comparison,
+)
+from src.eval.multiturn.dataset import load_multiturn_dataset, multiturn_dataset_stats
+from src.eval.multiturn.evaluate import run_multiturn_evaluation
+from src.eval.multiturn.models import (
+    ALL_MULTITURN_RAGAS_METRIC_NAMES,
+    MULTITURN_METRIC_CHOICES,
+    MultiTurnEvaluationConfig,
+    resolve_multiturn_metrics,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -90,22 +105,57 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     sweep.add_argument("--name", default=None, help="Comparison file stem")
     sweep.set_defaults(handler=_run_sweep)
 
+    validate_mt = subparsers.add_parser(
+        "validate-multiturn", help="Validate a multi-turn dataset and print its stats"
+    )
+    validate_mt.add_argument("--dataset", type=Path, required=True)
+    validate_mt.set_defaults(handler=_run_validate_multiturn)
+
+    evaluate_mt = subparsers.add_parser(
+        "evaluate-multiturn", help="Score a multi-turn dataset with RAGAS"
+    )
+    _add_evaluate_multiturn_args(evaluate_mt)
+    evaluate_mt.set_defaults(handler=_run_evaluate_multiturn)
+
+    compare_mt = subparsers.add_parser(
+        "compare-multiturn", help="Compare multi-turn evaluation reports"
+    )
+    compare_mt.add_argument("reports", type=Path, nargs="+")
+    compare_mt.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
+    compare_mt.add_argument("--name", default=None, help="Comparison file stem")
+    _add_format_args(compare_mt)
+    compare_mt.set_defaults(handler=_run_compare_multiturn)
+
+    sweep_mt = subparsers.add_parser(
+        "sweep-multiturn",
+        help="Run live multi-turn evaluation for every retrieval strategy, then compare",
+    )
+    _add_sweep_multiturn_args(sweep_mt)
+    sweep_mt.add_argument("--strategies", nargs="+", default=list(DEFAULT_STRATEGIES))
+    sweep_mt.add_argument("--name", default=None, help="Comparison file stem")
+    sweep_mt.set_defaults(handler=_run_sweep_multiturn)
+
     return parser.parse_args(argv)
 
 
-def _add_shared_run_args(parser: argparse.ArgumentParser) -> None:
+def _add_shared_run_args(
+    parser: argparse.ArgumentParser,
+    *,
+    metric_choices: Sequence[str] = (*ALL_METRIC_NAMES, "ragas", "all"),
+    concurrency_help: str = f"Number of samples to evaluate concurrently (default: {DEFAULT_CONCURRENCY})",
+) -> None:
     parser.add_argument("--dataset", type=Path, required=True, help="Dataset JSONL path")
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
     parser.add_argument(
         "--concurrency",
         type=int,
         default=DEFAULT_CONCURRENCY,
-        help=f"Number of samples to evaluate concurrently (default: {DEFAULT_CONCURRENCY})",
+        help=concurrency_help,
     )
     parser.add_argument(
         "--metrics",
         nargs="+",
-        choices=(*ALL_METRIC_NAMES, "ragas", "all"),
+        choices=metric_choices,
         default=None,
         help="Metrics to run (default: RAGAS metrics + passage_recall when OCR cache exists)",
     )
@@ -167,6 +217,54 @@ def _add_evaluate_args(parser: argparse.ArgumentParser) -> None:
 
 def _add_sweep_args(parser: argparse.ArgumentParser) -> None:
     _add_shared_run_args(parser)
+    _add_openrouter_args(parser)
+
+
+def _add_evaluate_multiturn_args(parser: argparse.ArgumentParser) -> None:
+    _add_shared_run_args(
+        parser,
+        metric_choices=MULTITURN_METRIC_CHOICES,
+        concurrency_help=(
+            f"Number of conversations to evaluate concurrently (default: {DEFAULT_CONCURRENCY})"
+        ),
+    )
+    parser.add_argument(
+        "--mode",
+        choices=("fixture", "live"),
+        default="fixture",
+        help="'fixture' scores a --fixture file (JSON/report/turns.jsonl); 'live' runs full LangGraph",
+    )
+    parser.add_argument(
+        "--fixture",
+        type=Path,
+        default=None,
+        help="Multi-turn responses JSON, prior multi-turn report .json, or turns.jsonl",
+    )
+    parser.add_argument("--run-name", default=None, help="Report file stem")
+    parser.add_argument(
+        "--resume",
+        type=Path,
+        default=None,
+        help="Resume an interrupted multi-turn evaluation from .checkpoint.jsonl or .json report",
+    )
+    parser.add_argument(
+        "--strategy",
+        choices=DEFAULT_STRATEGIES,
+        default=None,
+        help="Override RETRIEVAL_STRATEGY for this run",
+    )
+    parser.add_argument("--top-k", type=int, default=None, help="Override RETRIEVAL_TOP_K")
+    _add_openrouter_args(parser)
+
+
+def _add_sweep_multiturn_args(parser: argparse.ArgumentParser) -> None:
+    _add_shared_run_args(
+        parser,
+        metric_choices=MULTITURN_METRIC_CHOICES,
+        concurrency_help=(
+            f"Number of conversations to evaluate concurrently (default: {DEFAULT_CONCURRENCY})"
+        ),
+    )
     _add_openrouter_args(parser)
 
 
@@ -319,6 +417,99 @@ def _run_sweep(args: argparse.Namespace) -> None:
         print(f"  {kind:9s} {path}")
 
 
+def _run_validate_multiturn(args: argparse.Namespace) -> None:
+    try:
+        conversations = load_multiturn_dataset(args.dataset)
+    except DatasetError as exc:
+        for error in exc.errors:
+            print(error, file=sys.stderr)
+        raise SystemExit(1) from exc
+    print(json.dumps(multiturn_dataset_stats(conversations), indent=2))
+
+
+def _run_evaluate_multiturn(args: argparse.Namespace) -> None:
+    if args.mode == "live" and args.fixture:
+        raise SystemExit("--fixture only applies to --mode fixture")
+    if args.concurrency < 1:
+        raise SystemExit("--concurrency must be at least 1")
+    _apply_env_overrides(args)
+    ocr_cache = args.ocr_cache if args.ocr_cache is not None else DEFAULT_OCR_CACHE_DIR
+    has_ocr_cache = ocr_cache.is_dir()
+    if args.metrics is None:
+        resolved_metrics = resolve_multiturn_metrics(None, include_passage_recall=has_ocr_cache)
+    else:
+        resolved_metrics = resolve_multiturn_metrics(args.metrics, include_passage_recall=True)
+    needs_openrouter = args.mode == "live" or any(
+        name in ALL_MULTITURN_RAGAS_METRIC_NAMES for name in resolved_metrics
+    )
+    openrouter = _openrouter_settings(args) if needs_openrouter else None
+
+    output_dir = args.output_dir
+    if args.resume is not None and is_default_reports_dir(output_dir):
+        output_dir = args.resume.parent
+    config = MultiTurnEvaluationConfig(
+        dataset_path=args.dataset,
+        mode=args.mode,
+        fixture_path=args.fixture,
+        output_dir=output_dir,
+        run_name=args.run_name,
+        openrouter=openrouter,
+        resume_from=args.resume,
+        concurrency=args.concurrency,
+        metrics=resolved_metrics,
+        ocr_cache_dir=ocr_cache if "passage_recall" in resolved_metrics else None,
+        corpus_path=args.corpus,
+        output_formats=resolve_output_formats(args.formats),
+    )
+    stop_event = threading.Event()
+    with _install_interrupt_handler(stop_event):
+        report = asyncio.run(run_multiturn_evaluation(config, stop_event=stop_event))
+    _print_multiturn_report_summary(report, args)
+    status = report["run"].get("status", "completed")
+    if status == "interrupted":
+        raise SystemExit(130)
+    if status == "insufficient_credits":
+        raise SystemExit(2)
+
+
+def _run_compare_multiturn(args: argparse.Namespace) -> None:
+    comparison = build_multiturn_comparison(load_multiturn_reports(args.reports))
+    paths = write_multiturn_comparison(
+        comparison,
+        args.output_dir,
+        args.name,
+        formats=resolve_output_formats(args.formats),
+    )
+    print(render_multiturn_comparison_markdown(comparison))
+    print("Comparison artifacts:")
+    for kind, path in paths.items():
+        print(f"  {kind:9s} {path}")
+
+
+def _run_sweep_multiturn(args: argparse.Namespace) -> None:
+    if args.concurrency < 1:
+        raise SystemExit("--concurrency must be at least 1")
+    output_dir = resolve_output_dir(args.output_dir, dataset_name=args.dataset.stem)
+    output_dir = output_dir if output_dir.is_absolute() else repo_root() / output_dir
+    report_paths = sweep_multiturn_strategies(
+        dataset=args.dataset,
+        strategies=args.strategies,
+        output_dir=output_dir,
+        extra_args=_passthrough_args(args),
+    )
+    comparison = build_multiturn_comparison(load_multiturn_reports(report_paths))
+    paths = write_multiturn_comparison(
+        comparison,
+        output_dir,
+        args.name,
+        formats=resolve_output_formats(args.formats),
+    )
+    print(render_multiturn_comparison_markdown(comparison))
+    print("Comparison artifacts:")
+    for kind, path in paths.items():
+        print(f"  {kind:9s} {path}")
+
+
 def _apply_env_overrides(args: argparse.Namespace) -> None:
     """Apply retrieval overrides before any settings object is created."""
     strategy = getattr(args, "strategy", None)
@@ -402,6 +593,60 @@ def _print_report_summary(
         print(
             "\nResume with:\n"
             f"  uv run ragas-eval evaluate --dataset {run['dataset']['path']} "
+            f"--mode {run['mode']}{fixture_flag} --resume {checkpoint}"
+        )
+
+
+def _print_multiturn_report_summary(
+    report: dict[str, Any],
+    args: argparse.Namespace | None = None,
+) -> None:
+    run = report["run"]
+    agg = report["aggregate"]
+    conv_count = run["dataset"]["conversation_count"]
+    total_convs = run["dataset"].get("total_conversations", conv_count)
+    turn_count = run["dataset"]["turn_count"]
+    status = run.get("status", "completed")
+    print(f"\n=== {run['name']} (multi-turn) ===")
+    print(
+        f"dataset={run['dataset']['name']} conversations={conv_count}/{total_convs} "
+        f"turns={turn_count} mode={run['mode']} strategy={run['retrieval']['strategy']} "
+        f"status={status}"
+    )
+    if run.get("stop_reason"):
+        print(f"stopped: {run['stop_reason']}")
+    if agg["conversation_metrics"]:
+        print("Conversation-level metrics:")
+        for metric, entry in agg["conversation_metrics"].items():
+            mean = f"{entry['mean']:.4f}" if entry["mean"] is not None else "n/a"
+            print(
+                f"  {metric:32s} {mean}  "
+                f"(scored={entry['scored']}, skipped={entry['skipped']}, failed={entry['failed']})"
+            )
+    if agg["turn_metrics_macro"]:
+        print("Per-turn RAG metrics (macro / micro):")
+        for metric, macro in agg["turn_metrics_macro"].items():
+            micro = agg["turn_metrics_micro"][metric]
+            macro_mean = f"{macro['mean']:.4f}" if macro["mean"] is not None else "n/a"
+            micro_mean = f"{micro['mean']:.4f}" if micro["mean"] is not None else "n/a"
+            print(
+                f"  {metric:32s} macro={macro_mean} ({macro['scored']}/{macro['skipped']}/{macro['failed']})  "
+                f"micro={micro_mean} ({micro['scored']}/{micro['skipped']}/{micro['failed']})"
+            )
+    usage = report["usage"]
+    print(
+        f"usage: {usage['request_count']} requests, {usage['total_tokens']} tokens, "
+        f"${usage['cost_usd']:.4f}"
+    )
+    print("Artifacts:")
+    for kind, path in report["artifacts"].items():
+        print(f"  {kind:10s} {path}")
+    checkpoint = report["artifacts"].get("checkpoint")
+    if status != "completed" and checkpoint:
+        fixture_flag = f" --fixture {args.fixture}" if args and args.fixture else ""
+        print(
+            "\nResume with:\n"
+            f"  uv run ragas-eval evaluate-multiturn --dataset {run['dataset']['path']} "
             f"--mode {run['mode']}{fixture_flag} --resume {checkpoint}"
         )
 

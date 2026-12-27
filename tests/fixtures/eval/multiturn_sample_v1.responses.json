@@ -1,0 +1,260 @@
+{
+  "mt_001": {
+    "turns": [
+      {
+        "response": "Total beban studi semester III dalam Kurikulum Teknik Informatika Unpas 2021 adalah 18 SKS, terdiri dari 15 SKS teori dan 3 SKS praktikum [1].",
+        "retrieved_contexts": [
+          "| Jumlah Beban Studi Semester III | Jumlah Beban Studi Semester III | Jumlah Beban Studi Semester III | 15 | 3 | 0 | 18 |"
+        ],
+        "retrieved_chunks": [
+          {
+            "document_id": "7c387d51-283b-4187-aacd-57cff0700a14",
+            "start_char": 121355,
+            "end_char": 121589,
+            "in_context": true
+          }
+        ],
+        "intent": "query_document",
+        "resolved_query": "total beban studi semester III kurikulum Teknik Informatika Unpas 2021",
+        "follow_up": false
+      },
+      {
+        "response": "Dari total 18 SKS pada semester III, beban praktikumnya adalah 3 SKS [1].",
+        "retrieved_contexts": [
+          "| Jumlah Beban Studi Semester III | Jumlah Beban Studi Semester III | Jumlah Beban Studi Semester III | 15 | 3 | 0 | 18 |"
+        ],
+        "retrieved_chunks": [
+          {
+            "document_id": "7c387d51-283b-4187-aacd-57cff0700a14",
+            "start_char": 121355,
+            "end_char": 121589,
+            "in_context": true
+          }
+        ],
+        "intent": "query_document",
+        "resolved_query": "jumlah SKS praktikum semester III kurikulum Teknik Informatika Unpas 2021",
+        "follow_up": true
+      },
+      {
+        "response": "Mata kuliah praktikum semester III terdiri dari Praktikum Basis Data (IF21W0307, 2 SKS) dan Praktikum Infrastruktur (IF21W0308, 1 SKS) [1].",
+        "retrieved_contexts": [
+          "| 7 | IF21W0307 | Praktikum Basis Data |  | 2 |  | 2 |\n| 8 | IF21W0308 | Praktikum Infrastruktur |  | 1 |  | 1 |"
+        ],
+        "retrieved_chunks": [
+          {
+            "document_id": "7c387d51-283b-4187-aacd-57cff0700a14",
+            "start_char": 121355,
+            "end_char": 121589,
+            "in_context": true
+          }
+        ],
+        "intent": "query_document",
+        "resolved_query": "daftar mata kuliah praktikum semester III kurikulum Teknik Informatika Unpas 2021",
+        "follow_up": true
+      }
+    ]
+  },
+  "mt_002": {
+    "turns": [
+      {
+        "response": "Kode mata kuliah Internet of Things di Kurikulum Teknik Informatika Unpas 2021 adalah IF21W0502 [1].",
+        "retrieved_contexts": [
+          "| 33 | IF21W0502 | Internet of Things | CPL03, CPL07 |"
+        ],
+        "retrieved_chunks": [
+          {
+            "document_id": "7c387d51-283b-4187-aacd-57cff0700a14",
+            "start_char": 55243,
+            "end_char": 55297,
+            "in_context": true
+          }
+        ],
+        "intent": "query_document",
+        "resolved_query": "kode mata kuliah Internet of Things kurikulum Informatika Unpas 2021",
+        "follow_up": false
+      },
+      {
+        "response": "PRS hanya dapat dilakukan sesuai jadwal kalender akademik. Jika terlambat melakukan PRS, mahasiswa hanya berhak atas hasil rencana studi dari perwalian sebelumnya [1].",
+        "retrieved_contexts": [
+          "Pelaksanaan PRS hanya dapat dilakukan sesuai jadwal yang ditetapkan pada kalender akademik. Apabila mahasiswa terlambat melakukan PRS, maka mahasiswa hanya berhak atas hasil rencana studi pada perwalian sebelumnya."
+        ],
+        "retrieved_chunks": [
+          {
+            "document_id": "80842d70-1d93-4a95-9f4f-556a27c0f290",
+            "start_char": 117894,
+            "end_char": 118108,
+            "in_context": true
+          }
+        ],
+        "intent": "query_document",
+        "resolved_query": "aturan keterlambatan PRS Perubahan Rencana Studi panduan akademik FT Unpas 2023/2024",
+        "follow_up": false
+      }
+    ]
+  },
+  "mt_003": {
+    "turns": [
+      {
+        "response": "IPS semester sebelumnya dapat dilihat di menu Kartu Hasil Studi (KHS) pada aplikasi SITU 2.0 [1], sedangkan jadwal kuliah termasuk yang bentrok muncul di menu KRS [2].",
+        "retrieved_contexts": [
+          "IPs tersebut dapat dilihat di menu Kartu Hasil Studi (KHS) Semester Ganjil atau Genap Tahun Akademik sebelumnya melalui aplikasi SITU 2.0",
+          "Jadwal kuliah akan muncul di menu KRS termasuk jika ada yang bentrok"
+        ],
+        "retrieved_chunks": [
+          {
+            "document_id": "80842d70-1d93-4a95-9f4f-556a27c0f290",
+            "start_char": 115423,
+            "end_char": 115560,
+            "in_context": true
+          },
+          {
+            "document_id": "80842d70-1d93-4a95-9f4f-556a27c0f290",
+            "start_char": 117534,
+            "end_char": 117602,
+            "in_context": true
+          }
+        ],
+        "intent": "query_document",
+        "resolved_query": "menu melihat IPS semester sebelumnya KHS dan jadwal kuliah bentrok KRS SITU 2.0",
+        "follow_up": false
+      },
+      {
+        "response": "Untuk IPS di atas 3,0, batas maksimum pengambilan SKS adalah 24 SKS [1]. Mata kuliah praktikum semester 3 pada Daftar Mata Kuliah Informatika adalah Praktikum Basis Data (IF21W0307) dan Praktikum Infrastruktur (IF21W0308) [2].",
+        "retrieved_contexts": [
+          "| IPs≤3.0 | : | 20 |\n| Ips>3.0 | : | 24 |",
+          "| IF21W0307 | Praktikum Basis Data |\n| IF21W0308 | Praktikum Infrastruktur |"
+        ],
+        "retrieved_chunks": [
+          {
+            "document_id": "80842d70-1d93-4a95-9f4f-556a27c0f290",
+            "start_char": 115739,
+            "end_char": 115780,
+            "in_context": true
+          },
+          {
+            "document_id": "74a3bbb1-08ad-4f2e-acba-3eb8f321f5b4",
+            "start_char": 1383,
+            "end_char": 1459,
+            "in_context": true
+          }
+        ],
+        "intent": "query_document",
+        "resolved_query": "maksimal SKS IPS di atas 3.0 perwalian dan mata kuliah praktikum semester 3 Informatika",
+        "follow_up": true
+      }
+    ]
+  },
+  "mt_004": {
+    "turns": [
+      {
+        "response": "Halo! Silakan sampaikan pertanyaan spesifik Anda mengenai aturan cuti akademik.",
+        "retrieved_contexts": [],
+        "retrieved_chunks": [],
+        "intent": "general_chat",
+        "resolved_query": null,
+        "follow_up": null
+      },
+      {
+        "response": "Cuti akademik di FT Unpas diberikan minimal 1 tahun akademik dan maksimal 2 tahun akademik, serta tidak menambah masa studi (tetap 7 tahun termasuk masa cuti) [1].",
+        "retrieved_contexts": [
+          "a. Cuti akademik, minimal satu tahun akademik dan maksimal 2 tahun akademik\nb. Cuti akademik tidak menambah masa studi . Masa Studi tetap 7 tahun termasuk masa cuti yang diambil."
+        ],
+        "retrieved_chunks": [
+          {
+            "document_id": "80842d70-1d93-4a95-9f4f-556a27c0f290",
+            "start_char": 140854,
+            "end_char": 141032,
+            "in_context": true
+          }
+        ],
+        "intent": "query_document",
+        "resolved_query": "batas minimal maksimal cuti akademik masa studi FT Unpas",
+        "follow_up": false
+      },
+      {
+        "response": "Ya, mahasiswa yang menjalani cuti akademik tetap berstatus mahasiswa dan wajib melakukan herregistrasi setiap tahun. Masa pengurusan cuti akademik adalah 1 Juli hingga 30 September [1].",
+        "retrieved_contexts": [
+          "c. Tetap berstatus sebagai mahasiswa dan wajib melakukan herregistrasi setiap tahun selama menjalani cuti akademiknya.\nd. Masa pengurusan cuti akademik adalah 1 Juli - 30 September"
+        ],
+        "retrieved_chunks": [
+          {
+            "document_id": "80842d70-1d93-4a95-9f4f-556a27c0f290",
+            "start_char": 141033,
+            "end_char": 141213,
+            "in_context": true
+          }
+        ],
+        "intent": "query_document",
+        "resolved_query": "kewajiban herregistrasi cuti akademik dan jadwal masa pengurusan cuti akademik FT Unpas",
+        "follow_up": true
+      }
+    ]
+  },
+  "mt_005": {
+    "turns": [
+      {
+        "response": "Masa pengurusan cuti akademik di Fakultas Teknik Unpas adalah 1 Juli hingga 30 September [1].",
+        "retrieved_contexts": [
+          "c. Tetap berstatus sebagai mahasiswa dan wajib melakukan herregistrasi setiap tahun selama menjalani cuti akademiknya.\nd. Masa pengurusan cuti akademik adalah 1 Juli - 30 September"
+        ],
+        "retrieved_chunks": [
+          {
+            "document_id": "80842d70-1d93-4a95-9f4f-556a27c0f290",
+            "start_char": 141033,
+            "end_char": 141213,
+            "in_context": true
+          }
+        ],
+        "intent": "query_document",
+        "resolved_query": "masa pengurusan cuti akademik Fakultas Teknik Unpas",
+        "follow_up": false
+      },
+      {
+        "response": "Saya tidak memiliki akses ke data pribadi atau status pengajuan cuti akademik berdasarkan NIM. Silakan cek melalui sistem akademik resmi atau hubungi bagian akademik FT Unpas.",
+        "retrieved_contexts": [],
+        "retrieved_chunks": [],
+        "intent": "general_chat",
+        "resolved_query": null,
+        "follow_up": null
+      }
+    ]
+  },
+  "mt_006": {
+    "turns": [
+      {
+        "response": "Contoh kegiatan ilmiah dalam pembinaan Penalaran Mahasiswa meliputi Simposium, Diskusi-panel, Lokarya, Lomba Karya Tulis Ilmiah, dan Pendidikan Politik di tingkat intern maupun luar kampus [1].",
+        "retrieved_contexts": [
+          "1) Kegiatan Ilmiah : Simposium, Diskusi-panel, Lokarya, Lomba Karya Tulis Ilmiah, Pendidikan Politik, kegiatan ini dapat dilakukan ditingkat intern kampus maupun di luar kampus."
+        ],
+        "retrieved_chunks": [
+          {
+            "document_id": "f8acf878-e53d-432d-ac2d-dd37db8808a7",
+            "start_char": 98558,
+            "end_char": 98735,
+            "in_context": true
+          }
+        ],
+        "intent": "query_document",
+        "resolved_query": "contoh kegiatan ilmiah pembinaan Penalaran Mahasiswa Pedoman Kemahasiswaan Unpas",
+        "follow_up": false
+      },
+      {
+        "response": "Pada bidang Kesejahteraan Mahasiswa, pemberian beasiswa mendapatkan banyak tambahan dari instansi-instansi lain, baik dari pemerintah maupun swasta [1].",
+        "retrieved_contexts": [
+          "1) Beasiswa Mahasiswa, pemberian beasiswa pada tahun-tahun ini banyak tambahan pemberian beasiswa dari Instansi-instansi lain, baik dari pemerintah maupunswasta."
+        ],
+        "retrieved_chunks": [
+          {
+            "document_id": "f8acf878-e53d-432d-ac2d-dd37db8808a7",
+            "start_char": 99249,
+            "end_char": 99410,
+            "in_context": true
+          }
+        ],
+        "intent": "query_document",
+        "resolved_query": "penjelasan beasiswa Kesejahteraan Mahasiswa Pedoman Kemahasiswaan Unpas",
+        "follow_up": true
+      }
+    ]
+  }
+}

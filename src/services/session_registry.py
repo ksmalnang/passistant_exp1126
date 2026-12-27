@@ -49,6 +49,10 @@ class InMemorySessionManager:
             if len(self._sessions) <= self._max_sessions:
                 break
 
+    def get(self, thread_id: str) -> ChatAgent | None:
+        """Return an existing agent without creating one, or None."""
+        return self._sessions.get(thread_id)
+
     def contains(self, thread_id: str) -> bool:
         """Whether a session is currently registered."""
         return thread_id in self._sessions

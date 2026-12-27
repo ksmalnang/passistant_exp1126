@@ -41,19 +41,11 @@ def chunks_from_sample(sample: dict[str, Any]) -> list[dict[str, Any]]:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--report", type=Path, required=True)
-    parser.add_argument("--prompt", type=Path, default=None)
-    parser.add_argument("--editor-prompt", type=Path, default=None)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
 
     report = json.loads(args.report.read_text(encoding="utf-8"))
-    prompt = args.prompt.read_text(encoding="utf-8") if args.prompt else None
-    editor = None
-    if args.editor_prompt:
-        from src.services.response_generation import GroundedAnswerEditor
-
-        editor = GroundedAnswerEditor(prompt=args.editor_prompt.read_text(encoding="utf-8"))
-    service = ResponseGenerationService(system_prompt=prompt, grounding_editor=editor)
+    service = ResponseGenerationService()
     responses: dict[str, dict[str, Any]] = {}
     started = time.perf_counter()
     for position, sample in enumerate(report["samples"], start=1):
@@ -67,7 +59,9 @@ def main() -> None:
             "response": result.get("draft_response") or "",
             "retrieved_contexts": sample.get("retrieved_contexts") or [],
         }
-        print(f"[{position}/{len(report['samples'])}] {sample['id']} {time.perf_counter() - started:.0f}s")
+        print(
+            f"[{position}/{len(report['samples'])}] {sample['id']} {time.perf_counter() - started:.0f}s"
+        )
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(responses, ensure_ascii=False, indent=2), encoding="utf-8")

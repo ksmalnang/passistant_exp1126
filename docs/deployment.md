@@ -123,13 +123,16 @@ APP_ENV=production
 DEBUG=false
 LOG_LEVEL=INFO
 LOG_FORMAT=json
-LOG_FILE=/var/log/passistant/app.log
+LOG_FILE=/var/log/passistant/passistant.jsonl
 REDIS_CACHE_TTL_SECONDS=600
 ```
 
-`LOG_FORMAT=json` keeps the fields you investigate with queryable (`request_id`, `event`,
-`error.type`, `duration_ms`); mount a volume for `LOG_FILE`, or configure the container log
-driver with a size cap, so records survive a restart.
+`LOG_FORMAT=json` keeps stdout queryable, while `LOG_FILE` (default `data/logs/passistant.jsonl`,
+10 MB x 5 backups; leave empty to disable) always writes clean single-line JSONL records with
+top-level correlation/context fields (`request_id`, `session_id`, `event`, `duration_ms`) and a
+typed `error` object (`type`, `message`, `stack`) with no duplicate `context` or `exception` keys.
+Mount a volume for `LOG_FILE`, or configure the container log driver with a size cap, so records
+survive a restart.
 
 ## Telegram Bot Deployment
 

@@ -86,7 +86,6 @@ class DocumentDeletionService:
                                 document_id,
                                 exc,
                             )
-                self._cache.delete_prefix(f"doc:{document_id}:")
                 if keep_files:
                     continue
                 if raw_path is not None:

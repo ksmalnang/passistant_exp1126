@@ -106,6 +106,26 @@ class Settings(BaseSettings):
         description="Minimum Jev confidence to accept an intent classification without LLM fallback",
     )
 
+    # --- Guardrails Configuration ---
+    JEV_GUARDRAILS_ENABLED: bool = Field(
+        default=True,
+        description="Use Jev for input safety classification and gated output leak detection",
+    )
+    JEV_GUARDRAIL_THRESHOLD: float = Field(
+        default=0.7,
+        ge=0.0,
+        le=1.0,
+        description="Minimum Jev probability to trigger an input or output guardrail block",
+    )
+    GUARDRAIL_FAIL_CLOSED: bool = Field(
+        default=False,
+        description="Reject requests when Jev input guardrail fails instead of falling back to deterministic rules",
+    )
+    GUARDRAIL_ALLOWED_EMAIL_DOMAINS: list[str] = Field(
+        default_factory=lambda: ["unpas.ac.id"],
+        description="Institutional email domains preserved by OutputGuard (exact domain match only)",
+    )
+
     # --- RAGAS Evaluation ---
     RAGAS_LLM_MODEL: str = Field(
         default="",
@@ -174,7 +194,7 @@ class Settings(BaseSettings):
     # --- Qdrant Vector Database ---
     QDRANT_URL: str = Field(default="http://localhost:6333")
     QDRANT_API_KEY: Optional[str] = Field(default=None)
-    QDRANT_COLLECTION_NAME: Optional [str] = Field(default=None)
+    QDRANT_COLLECTION_NAME: Optional[str] = Field(default=None)
     VECTOR_SIZE: int = Field(default=4096, description="Embedding vector dimension")
     RETRIEVAL_STRATEGY: Literal["similarity", "rrf", "reranker"] = Field(
         default="similarity",
@@ -202,21 +222,6 @@ class Settings(BaseSettings):
         default=8192,
         ge=1,
         description="Maximum chunk-text tokens for rrf/reranker seeds and their document neighbors",
-    )
-    GROUNDING_EDITOR_ENABLED: bool = Field(
-        default=False,
-        description=(
-            "Run a second pass that removes answer claims not directly supported by the "
-            "retrieved excerpts before returning the response"
-        ),
-    )
-    RESPONSE_PROMPT_FILE: Optional[Path] = Field(
-        default=None,
-        description="Optional system prompt file for response generation experiments",
-    )
-    GROUNDING_EDITOR_PROMPT_FILE: Optional[Path] = Field(
-        default=None,
-        description="Optional grounding editor prompt file",
     )
     RERANKER_PROVIDER: Literal["openrouter", "jina", "custom", "local"] = Field(
         default="openrouter",
@@ -362,8 +367,8 @@ class Settings(BaseSettings):
         description="Log output format: console (human-friendly), json (structured/APM), or rfc5424 (syslog)",
     )
     LOG_FILE: Optional[str] = Field(
-        default=None,
-        description="Optional file path for rotating log output",
+        default="data/logs/passistant.jsonl",
+        description="Path for rotating JSONL log output (10 MB x 5 backups). Leave empty to disable.",
     )
     LOG_APP_NAME: str = Field(default="PASsistant")
     LOG_SYSLOG_FACILITY: int = Field(

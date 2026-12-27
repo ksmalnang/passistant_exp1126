@@ -38,8 +38,11 @@ uv run uvicorn src.api:app --reload --port 8000
   responses include a `Retry-After` header. WebSocket messages are checked
   against the same limiter. Chat cancellation remains available when this limit
   has been exhausted.
-- Most errors use FastAPI's standard JSON shape: `{"detail":"..."}`. Chat
-  guardrail rejections return `400`; rate limits return `429`.
+- Most errors use FastAPI's standard JSON shape: `{"detail":"..."}`. Security
+  guardrail rejections (`prompt_injection`, `empty_message`, `message_too_long`,
+  `guardrail_unavailable`) return `400`; `out_of_scope` and
+  `unauthorized_data_request` verdicts return a short refusal response without
+  invoking the RAG workflow; rate limits return `429`.
 - The CORS middleware allows `GET`, `POST`, `PATCH`, `DELETE`, and `OPTIONS`, with
   `Content-Type`, `Authorization`, `X-Admin-Key`, `Last-Event-ID`, and
   `X-Request-ID` request headers, and exposes `X-Request-ID`, `Location`, and

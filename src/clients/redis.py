@@ -84,6 +84,57 @@ class RedisCache:
             return False
         return True
 
+    def get_many_json(self, keys: list[str]) -> list[Any | None]:
+        """Get multiple JSON values from cache in a single roundtrip."""
+        if not keys:
+            return []
+        if not self.client:
+            return [None] * len(keys)
+        try:
+            raw_values = cast(list[Any], self.client.mget([self._key(key) for key in keys]))
+        except RedisError as exc:
+            logger.warning("Redis mget failed for %d keys: %s", len(keys), exc)
+            return [None] * len(keys)
+
+        results: list[Any | None] = []
+        for key, cached in zip(keys, raw_values, strict=True):
+            if cached is None:
+                results.append(None)
+            elif isinstance(cached, (str, bytes, bytearray)):
+                results.append(json.loads(cached))
+            else:
+                logger.warning("Redis returned non-JSON-compatible payload for key %s", key)
+                results.append(None)
+        return results
+
+    def set_many_json(
+        self,
+        items: list[tuple[str, Any]],
+        ttl_seconds: int | None = None,
+    ) -> bool:
+        """Set multiple JSON values in cache using a single Redis pipeline."""
+        if not items:
+            return True
+        if not self.client:
+            return False
+        expiry = self.default_ttl_seconds if ttl_seconds is None else ttl_seconds
+        encoded = [
+            (self._key(key), json.dumps(value, ensure_ascii=True, sort_keys=True))
+            for key, value in items
+        ]
+        try:
+            pipe = self.client.pipeline(transaction=False)
+            for full_key, payload in encoded:
+                if expiry <= 0:
+                    pipe.set(full_key, payload)
+                else:
+                    pipe.setex(full_key, expiry, payload)
+            pipe.execute()
+        except RedisError as exc:
+            logger.warning("Redis pipeline set failed for %d keys: %s", len(items), exc)
+            return False
+        return True
+
     def add_to_set(
         self,
         key: str,
@@ -101,17 +152,6 @@ class RedisCache:
                 self.client.expire(namespaced_key, expiry)
         except RedisError as exc:
             logger.warning("Redis sadd failed for key %s: %s", key, exc)
-
-    def get_set_members(self, key: str) -> set[str]:
-        """Read all members from a Redis set."""
-        if not self.client:
-            return set()
-        try:
-            members = cast(set[Any], self.client.smembers(self._key(key)))
-            return {str(value) for value in members}
-        except RedisError as exc:
-            logger.warning("Redis smembers failed for key %s: %s", key, exc)
-            return set()
 
     def delete(self, key: str) -> None:
         """Delete a single cache key."""

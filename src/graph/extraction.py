@@ -144,20 +144,9 @@ def entity_id(entity_type: str, name: str) -> str:
     return f"{entity_type.lower()}:{slug(name)}"
 
 
-def semester_entity(number: int) -> dict[str, Any]:
-    name = f"Semester {number}"
-    return {
-        "entity_id": entity_id("Semester", name),
-        "name": name,
-        "entity_type": "Semester",
-        "normalized_name": normalize_name(name),
-        "aliases": [],
-        "confidence": 1.0,
-        "evidence": name,
-    }
-
-
-def extract_deterministic(chunk: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+def extract_deterministic(
+    chunk: dict[str, Any],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Extract courses, semesters, and programs from explicit chunk text."""
     text = chunk.get("text") or ""
     entities: dict[str, dict[str, Any]] = {}
@@ -195,11 +184,7 @@ def extract_deterministic(chunk: dict[str, Any]) -> tuple[list[dict[str, Any]], 
         aliases = [
             f"Pilihan {number}",
             f"Kelompok Pilihan {number}",
-            *(
-                [f"Pilihan {roman}", f"Kelompok Pilihan {roman}"]
-                if roman
-                else []
-            ),
+            *([f"Pilihan {roman}", f"Kelompok Pilihan {roman}"] if roman else []),
         ]
         return add_entity("ElectiveGroup", f"Pilihan {number}", evidence, aliases=aliases)
 
@@ -220,7 +205,11 @@ def extract_deterministic(chunk: dict[str, Any]) -> tuple[list[dict[str, Any]], 
         if not name_cell or len(name_cell) < 3:
             continue
         sks = next(
-            (int(cell) for cell in cells[code_index + 2 :] if cell.isdigit() and 1 <= int(cell) <= 8),
+            (
+                int(cell)
+                for cell in cells[code_index + 2 :]
+                if cell.isdigit() and 1 <= int(cell) <= 8
+            ),
             None,
         )
         semester = _semester_from_code(code)
@@ -238,9 +227,7 @@ def extract_deterministic(chunk: dict[str, Any]) -> tuple[list[dict[str, Any]], 
             )
         if elective_group:
             group_eid = add_elective_group(elective_group, line.strip()[:240])
-            relationships.append(
-                _relationship(course_eid, "PART_OF", group_eid, line.strip(), 1.0)
-            )
+            relationships.append(_relationship(course_eid, "PART_OF", group_eid, line.strip(), 1.0))
         if code.startswith("IF21"):
             program_eid = add_entity("Program", "Teknik Informatika", line.strip()[:240])
             relationships.append(

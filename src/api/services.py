@@ -13,6 +13,7 @@ from typing import Any
 from fastapi import UploadFile
 from langchain_core.messages import AIMessage
 
+from src.agent import PASsistantAgent
 from src.api.helpers import create_document_processor
 from src.api.models import (
     ChatCancelResponse,
@@ -24,8 +25,10 @@ from src.api.models import (
 from src.api.sessions import session_manager
 from src.config.logging import reset_log_context, set_log_context
 from src.guardrails.output_guard import OutputGuard
+from src.guardrails.refusal import generate_refusal
 from src.services.contracts import AgentStreamUpdate, ChatAgent, DocumentProcessor, SessionManager
 from src.telemetry import current_run, end_run, start_run
+from src.utils.messages import message_text
 from src.utils.nodes.error_handler import CHAT_FAILURE_MESSAGE, safe_error_message
 
 logger = logging.getLogger(__name__)
@@ -40,7 +43,7 @@ def _assistant_text(state: Any) -> str | None:
         return str(state.draft_response)
     for message in reversed(getattr(state, "messages", None) or []):
         if isinstance(message, AIMessage):
-            return str(message.content)
+            return message_text(message.content)
     return None
 
 
@@ -51,7 +54,7 @@ def _response_text(state: Any) -> str:
         return text
     messages = getattr(state, "messages", None) or []
     if messages:
-        return str(messages[-1].content)
+        return message_text(messages[-1].content)
     return "I processed your request but have no response to provide."
 
 
@@ -122,6 +125,7 @@ class _RunStreamState:
     cancel_requested: bool = False
     status: ChatRunStatus = "running"
     streaming: bool = True
+    preclassified_intent: str | None = None
     response: ChatResponse | None = None
     failure_message: str | None = None
 
@@ -134,18 +138,102 @@ class ChatRouteService:
         self._active_runs: dict[str, _RunStreamState] = {}
         self._run_lock = asyncio.Lock()
 
-    async def handle_chat_message(self, message: str, thread_id: str | None = None) -> ChatResponse:
+    async def get_recent_history(
+        self,
+        thread_id: str | None,
+        *,
+        limit: int = 6,
+    ) -> str | None:
+        """Read recent conversation history for an existing session without creating one."""
+        if not thread_id:
+            return None
+        agent = self._session_manager.get(thread_id)
+        if isinstance(agent, PASsistantAgent):
+            return await agent.aget_history(limit=limit)
+        return None
+
+    async def handle_chat_message(
+        self,
+        message: str,
+        thread_id: str | None = None,
+        *,
+        intent: str | None = None,
+    ) -> ChatResponse:
         """Send a plain chat message to an agent session."""
-        return await self._chat(message, thread_id)
+        return await self._chat(message, thread_id, intent=intent)
+
+    async def handle_guardrail_refusal(
+        self,
+        *,
+        reason: str,
+        message: str,
+        thread_id: str | None = None,
+    ) -> ChatResponse:
+        """Return a short isolated refusal without starting a RAG workflow."""
+        refusal = await generate_refusal(reason, message)
+        return ChatResponse(
+            response=refusal,
+            thread_id=thread_id or str(uuid.uuid4()),
+            intent="general_chat",
+            documents_processed=0,
+            citations=[],
+        )
+
+    async def stream_guardrail_refusal(
+        self,
+        *,
+        reason: str,
+        message: str,
+        thread_id: str | None = None,
+    ) -> AsyncIterator[ChatStreamEvent]:
+        """Emit a standard completed stream containing the short isolated refusal."""
+        active_thread_id = thread_id or str(uuid.uuid4())
+        run_id = str(uuid.uuid4())
+        refusal = await generate_refusal(reason, message)
+
+        yield ChatStreamEvent(
+            event_id=f"{run_id}:1",
+            event_type="run.started",
+            thread_id=active_thread_id,
+            run_id=run_id,
+            timestamp=datetime.now(UTC),
+            sequence=1,
+            data={"message": "user request accepted", "resume_supported": False},
+        )
+        yield ChatStreamEvent(
+            event_id=f"{run_id}:2",
+            event_type="message.delta",
+            thread_id=active_thread_id,
+            run_id=run_id,
+            timestamp=datetime.now(UTC),
+            sequence=2,
+            data={"text": refusal, "index": len(refusal)},
+        )
+        yield ChatStreamEvent(
+            event_id=f"{run_id}:3",
+            event_type="run.completed",
+            thread_id=active_thread_id,
+            run_id=run_id,
+            timestamp=datetime.now(UTC),
+            sequence=3,
+            data={
+                "response": refusal,
+                "intent": "general_chat",
+                "documents_processed": 0,
+                "citations": [],
+            },
+        )
 
     def stream_chat_message(
         self,
         message: str,
         thread_id: str | None = None,
         last_event_id: str | None = None,
+        *,
+        intent: str | None = None,
     ) -> AsyncIterator[ChatStreamEvent]:
         """Start or resume a streamed chat run."""
-        return self._stream(message, thread_id, last_event_id)
+        return self._stream(message, thread_id, last_event_id, intent=intent)
 
     def encode_sse_event(self, event: ChatStreamEvent) -> str:
         """Encode a stream event as one SSE frame."""
@@ -153,12 +241,19 @@ class ChatRouteService:
             f"id: {event.event_id}\nevent: {event.event_type}\ndata: {event.model_dump_json()}\n\n"
         )
 
-    async def _chat(self, message: str, thread_id: str | None) -> ChatResponse:
+    async def _chat(
+        self,
+        message: str,
+        thread_id: str | None,
+        *,
+        intent: str | None = None,
+    ) -> ChatResponse:
         run = await self._start_or_resume_run(
             message=message,
             thread_id=thread_id,
             last_event_id=None,
             streaming=False,
+            intent=intent,
         )
         await run.done.wait()
         if run.status == "cancelled":
@@ -197,12 +292,15 @@ class ChatRouteService:
         message: str,
         thread_id: str | None,
         last_event_id: str | None,
+        *,
+        intent: str | None = None,
     ) -> AsyncIterator[ChatStreamEvent]:
         try:
             run_state = await self._start_or_resume_run(
                 message=message,
                 thread_id=thread_id,
                 last_event_id=last_event_id,
+                intent=intent,
             )
         except ChatRunResumeError as exc:
             run_id = str(uuid.uuid4())
@@ -240,6 +338,7 @@ class ChatRouteService:
         thread_id: str | None,
         last_event_id: str | None,
         streaming: bool = True,
+        intent: str | None = None,
     ) -> _RunStreamState:
         """Return an existing resumable run or start a new one."""
         async with self._run_lock:
@@ -269,6 +368,7 @@ class ChatRouteService:
                 run_id=str(uuid.uuid4()),
                 message=message,
                 streaming=streaming,
+                preclassified_intent=intent,
             )
             self._active_runs[active_thread_id] = run_state
             run_state.task = asyncio.create_task(
@@ -359,7 +459,12 @@ class ChatRouteService:
             if run_state.cancel_requested:
                 raise asyncio.CancelledError
             async with aclosing(
-                self._agent_updates(agent, message, run_state.streaming)
+                self._agent_updates(
+                    agent,
+                    message,
+                    run_state.streaming,
+                    intent=run_state.preclassified_intent,
+                )
             ) as updates:
                 async for update in updates:
                     if run_state.cancel_requested:
@@ -389,7 +494,11 @@ class ChatRouteService:
             if run_state.cancel_requested:
                 raise asyncio.CancelledError
             if final_state is None:
-                final_state = await agent.chat_with_state(message)
+                final_state = await self._invoke_agent(
+                    agent,
+                    message,
+                    intent=run_state.preclassified_intent,
+                )
             if run_state.cancel_requested:
                 raise asyncio.CancelledError
             intent = getattr(final_state, "current_intent", None)
@@ -398,7 +507,10 @@ class ChatRouteService:
                 run_state.status = "failed"
                 await fail(safe_error_message(error))
             else:
-                response_text = guard.filter_response(_response_text(final_state))
+                response_text = await guard.afilter_response(
+                    _response_text(final_state),
+                    session_id=run_state.thread_id,
+                )
                 citations = _citations(final_state)
                 run_state.response = ChatResponse(
                     response=response_text,
@@ -461,12 +573,32 @@ class ChatRouteService:
             self._session_manager.prune(self._running_threads())
             self._discard_evicted_runs()
 
+    async def _invoke_agent(
+        self,
+        agent: ChatAgent,
+        message: str,
+        *,
+        intent: str | None = None,
+    ) -> Any:
+        if intent is not None and isinstance(agent, PASsistantAgent):
+            return await agent.chat_with_state(message, intent=intent)
+        return await agent.chat_with_state(message)
+
     async def _agent_updates(
-        self, agent: ChatAgent, message: str, streaming: bool
+        self,
+        agent: ChatAgent,
+        message: str,
+        streaming: bool,
+        *,
+        intent: str | None = None,
     ) -> AsyncGenerator[AgentStreamUpdate, None]:
         """Keep the existing agent entry point for each transport."""
         if streaming:
-            stream = agent.stream_chat(message)
+            stream = (
+                agent.stream_chat(message, intent=intent)
+                if intent is not None and isinstance(agent, PASsistantAgent)
+                else agent.stream_chat(message)
+            )
             try:
                 async for update in stream:
                     yield update
@@ -475,7 +607,7 @@ class ChatRouteService:
                 if close is not None:
                     await close()
         else:
-            state = await agent.chat_with_state(message)
+            state = await self._invoke_agent(agent, message, intent=intent)
             yield AgentStreamUpdate(kind="final", state=state)
 
     async def _append_event(

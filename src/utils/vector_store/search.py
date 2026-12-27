@@ -32,6 +32,7 @@ class SearchOperations:
     reranker_model: str | None
     reranker_base_url: str | None
     bm25_vector_name: str
+    bm25_vectors_enabled: bool | None
     collection_name: str
     _RRF_RANK_CONSTANT: int
 
@@ -48,6 +49,10 @@ class SearchOperations:
         ) -> SparseVector | None: ...
         def _query_points(self, **kwargs: Any) -> list[Any]: ...
         def _rrf_weight(self, rank: int) -> float: ...
+
+    def _cache_enabled(self) -> bool:
+        """Return False only when a real RedisCache has no configured Redis client."""
+        return not (isinstance(self.cache, RedisCache) and not self.cache.enabled)
 
     async def search_similar(
         self,
@@ -69,7 +74,12 @@ class SearchOperations:
             Flat list of retrieved chunk results
         """
         await asyncio.to_thread(self._discover_bm25_support)
-        revision = await asyncio.to_thread(search_cache_revision, self.cache)
+        bm25_known = self.bm25_vectors_enabled
+        revision = (
+            await asyncio.to_thread(search_cache_revision, self.cache)
+            if self._cache_enabled()
+            else None
+        )
         cache_key = None
         if revision is not None:
             cache_key = self._build_search_cache_key(
@@ -86,7 +96,7 @@ class SearchOperations:
 
         query_embedding = await self._get_embeddings().aembed_query(query)
         await asyncio.to_thread(self._ensure_collection_for_vector_size, len(query_embedding))
-        if revision is not None:
+        if revision is not None and (cache_key is None or self.bm25_vectors_enabled != bm25_known):
             cache_key = self._build_search_cache_key(
                 query=query,
                 document_type=document_type,
@@ -120,38 +130,48 @@ class SearchOperations:
             return []
 
         await asyncio.to_thread(self._discover_bm25_support)
-        revision = await asyncio.to_thread(search_cache_revision, self.cache)
-        query_filter = self._build_document_filter(document_type)
-        cache_keys = [
-            self._build_search_cache_key(
-                query=query,
-                document_type=document_type,
-                top_k=top_k,
-                score_threshold=score_threshold,
-                revision=revision,
-                rerank=rerank,
-            )
-            if revision is not None
+        bm25_known = self.bm25_vectors_enabled
+        revision = (
+            await asyncio.to_thread(search_cache_revision, self.cache)
+            if self._cache_enabled()
             else None
-            for query in queries
-        ]
-
+        )
+        query_filter = self._build_document_filter(document_type)
         resolved: dict[int, list[dict]] = {}
         misses: list[int] = []
-        cached_values = await asyncio.to_thread(
-            lambda: [self.cache.get_json(key) if key else None for key in cache_keys]
-        )
-        for index, cached in enumerate(cached_values):
-            if cached is None:
-                misses.append(index)
+        if revision is not None:
+            cache_keys: list[str | None] = [
+                self._build_search_cache_key(
+                    query=query,
+                    document_type=document_type,
+                    top_k=top_k,
+                    score_threshold=score_threshold,
+                    revision=revision,
+                    rerank=rerank,
+                )
+                for query in queries
+            ]
+            lookup_keys = [key for key in cache_keys if key is not None]
+            if isinstance(self.cache, RedisCache):
+                cached_values = await asyncio.to_thread(self.cache.get_many_json, lookup_keys)
             else:
-                resolved[index] = cached
+                cached_values = await asyncio.to_thread(
+                    lambda: [self.cache.get_json(key) for key in lookup_keys]
+                )
+            for index, cached in enumerate(cached_values):
+                if cached is None:
+                    misses.append(index)
+                else:
+                    resolved[index] = cached
+        else:
+            cache_keys = [None] * len(queries)
+            misses = list(range(len(queries)))
 
         if misses:
             missed_queries = [queries[index] for index in misses]
             embeddings = await self._get_embeddings().aembed_documents(missed_queries)
             await asyncio.to_thread(self._ensure_collection_for_vector_size, len(embeddings[0]))
-            if revision is not None:
+            if revision is not None and self.bm25_vectors_enabled != bm25_known:
                 for index in misses:
                     cache_keys[index] = self._build_search_cache_key(
                         query=queries[index],
@@ -180,9 +200,12 @@ class SearchOperations:
                     to_cache.append((cache_key, found))
                 resolved[index] = found
             if to_cache:
-                await asyncio.to_thread(
-                    lambda: [self.cache.set_json(key, found) for key, found in to_cache]
-                )
+                if isinstance(self.cache, RedisCache):
+                    await asyncio.to_thread(self.cache.set_many_json, to_cache)
+                else:
+                    await asyncio.to_thread(
+                        lambda: [self.cache.set_json(key, found) for key, found in to_cache]
+                    )
 
         return [resolved[index] for index in range(len(queries))]
 
@@ -262,14 +285,21 @@ class SearchOperations:
         Neighbors inherit their seed's context score, not a reranker score.
         Missing positions in legacy payloads and document boundaries are skipped.
         """
+        existing_positions = {
+            (result.get("document_id"), result.get("chunk_index"))
+            for result in results
+            if result.get("document_id") and isinstance(result.get("chunk_index"), int)
+        }
         targets: dict[tuple[str, int], dict[str, Any]] = {}
         for result in results:
+            if result.get("origin") == "neighbor":
+                continue
             document_id = result.get("document_id")
             index = result.get("chunk_index")
             if not document_id or not isinstance(index, int):
                 continue
             for neighbor_index in (index - 1, index + 1):
-                if neighbor_index >= 0:
+                if neighbor_index >= 0 and (document_id, neighbor_index) not in existing_positions:
                     targets.setdefault((document_id, neighbor_index), result)
         if not targets:
             return results
@@ -282,7 +312,7 @@ class SearchOperations:
                 Filter(
                     must=[
                         FieldCondition(key="document_id", match=MatchValue(value=document_id)),
-                        FieldCondition(key="chunk_index", match=MatchAny(any=indices)),
+                        FieldCondition(key="chunk_index", match=MatchAny(any=sorted(set(indices)))),
                     ]
                 )
                 for document_id, indices in positions.items()
@@ -465,10 +495,12 @@ class SearchOperations:
 
     def _score_reranker_documents(self, query: str, documents: list[str]) -> list[float]:
         """Score documents with the configured reranker model, reusing cached scores."""
-        cache_key = self._build_rerank_cache_key(query, documents)
-        cached = self.cache.get_json(cache_key)
-        if isinstance(cached, list) and len(cached) == len(documents):
-            return [float(score) for score in cached]
+        cache_enabled = self._cache_enabled()
+        cache_key = self._build_rerank_cache_key(query, documents) if cache_enabled else None
+        if cache_key is not None:
+            cached = self.cache.get_json(cache_key)
+            if isinstance(cached, list) and len(cached) == len(documents):
+                return [float(score) for score in cached]
 
         scores = [
             float(score)
@@ -482,7 +514,8 @@ class SearchOperations:
                 "Reranker returned an unexpected number of scores: "
                 f"expected={len(documents)}, received={len(scores)}"
             )
-        self.cache.set_json(cache_key, scores, ttl_seconds=7 * 24 * 3600)
+        if cache_key is not None:
+            self.cache.set_json(cache_key, scores, ttl_seconds=7 * 24 * 3600)
         return scores
 
     def _build_reranker_document(self, result: dict[str, Any]) -> str:

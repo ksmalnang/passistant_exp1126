@@ -11,6 +11,8 @@ import contextlib
 import os
 from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass, field
+from pathlib import Path
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -38,7 +40,7 @@ class SystemEnvironment:
 
 @dataclass(slots=True)
 class KnowledgeBase:
-    """Seed and clean up documents in the shared live knowledge base."""
+    """Seed and clean up documents in the test's live knowledge base."""
 
     known_document_ids: list[str] = field(default_factory=list)
 
@@ -62,7 +64,7 @@ class KnowledgeBase:
         self.known_document_ids.append(document_id)
 
     def cleanup(self) -> None:
-        """Delete seeded chunks from the shared index."""
+        """Delete seeded chunks from the index."""
         from src.utils.tools import VectorStoreTools
 
         if not self.known_document_ids:
@@ -73,6 +75,29 @@ class KnowledgeBase:
                 tools.delete_document_chunks(document_id)
 
 
+def _reset_runtime_singletons() -> None:
+    """Drop cached workflow, session, and LLM singletons between system tests.
+
+    ``live_server_url`` runs FastAPI lifespan shutdown after each test, which
+    closes process-wide clients (Qdrant, Redis, GLM-OCR, decision client).
+    Resetting the compiled workflow guarantees the next test binds to fresh
+    open clients and current settings.
+    """
+    import src.clients.llm as llm_clients
+    import src.graphs.workflow as workflow_mod
+    import src.utils.nodes.document_processing as doc_processing_mod
+    from src.api.services import chat_service
+    from src.api.sessions import session_manager
+
+    workflow_mod._default_app = None
+    doc_processing_mod._default_document_processor = None
+    session_manager._sessions.clear()
+    chat_service._active_runs.clear()
+    llm_clients._llm_instance = None
+    llm_clients._rewrite_llm_instance = None
+    llm_clients._response_llm_instance = None
+
+
 def _require_opt_in() -> None:
     """Skip the calling test unless system testing is explicitly enabled."""
     if os.getenv(SYSTEM_TESTS_ENV_VAR, "").strip().lower() not in OPT_IN_VALUES:
@@ -80,6 +105,21 @@ def _require_opt_in() -> None:
             f"system tests are opt-in; export {SYSTEM_TESTS_ENV_VAR}=1 in an "
             "environment with live Qdrant and LLM credentials"
         )
+
+
+@pytest.fixture(autouse=True)
+def isolate_system_runtime(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[None]:
+    """Keep each system test isolated from closed clients, local files, and side-effect services."""
+    settings = get_settings()
+    monkeypatch.setattr(settings, "TELEGRAM_ENABLED", False)
+    monkeypatch.setattr(settings, "GRAPH_SYNC_ENABLED", False)
+    monkeypatch.setattr(settings, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(settings, "OCR_CACHE_DIR", None)
+    _reset_runtime_singletons()
+    try:
+        yield
+    finally:
+        _reset_runtime_singletons()
 
 
 @pytest.fixture
@@ -115,6 +155,25 @@ def system_environment() -> SystemEnvironment:
 
 
 @pytest.fixture
+def isolated_collection(
+    system_environment: SystemEnvironment,
+    monkeypatch: pytest.MonkeyPatch,
+) -> Iterator[str]:
+    """Point one test at a dedicated Qdrant collection and delete it afterwards.
+
+    Request this fixture before ``system_api_client`` so the live server
+    lifespan warms up and queries the isolated collection.
+    """
+    collection_name = f"system_e2e_{uuid4().hex[:8]}"
+    monkeypatch.setattr(get_settings(), "QDRANT_COLLECTION_NAME", collection_name)
+    try:
+        yield collection_name
+    finally:
+        with contextlib.suppress(Exception):
+            system_environment.qdrant.delete_collection(collection_name)
+
+
+@pytest.fixture
 def require_ocr(system_environment: SystemEnvironment) -> None:
     """Skip document-ingestion tests when the OCR provider is not configured."""
     if not system_environment.ocr_enabled:
@@ -122,8 +181,9 @@ def require_ocr(system_environment: SystemEnvironment) -> None:
 
 
 @pytest.fixture
-def knowledge_base(system_environment: SystemEnvironment) -> Iterator[KnowledgeBase]:
-    """Provide a seeding helper that removes its documents afterwards."""
+def knowledge_base(isolated_collection: str) -> Iterator[KnowledgeBase]:
+    """Provide a seeding helper bound to the test's isolated collection."""
+    del isolated_collection
     helper = KnowledgeBase()
     yield helper
     helper.cleanup()

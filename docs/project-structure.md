@@ -118,15 +118,15 @@ Services contain reusable operations that are independent of a particular transp
 - `contracts.py` — Shared service contracts and interfaces.
 - `document_processing.py` — Document processing and ingestion orchestration.
 - `indexing.py` — Chunk indexing and vector-store updates.
-- `ingestion_health.py` — Ingestion quality and health reporting.
 - `intent.py` — User-intent classification support.
 - `response_generation.py` — LLM response-generation service.
 - `session_registry.py` — Session registry behavior.
 
 ### `src/guardrails/` — Safety and traffic controls
 
-- `input_guard.py` — Detects unsafe or prompt-injection-style input.
-- `output_guard.py` — Filters sensitive information and prevents unsafe output.
+- `input_guard.py` — Deterministic normalization/injection pre-checks and unified Jev semantic classification (`prompt_injection`, `unauthorized_data_request`, `out_of_scope`, plus pre-classified `intent` routing in one call).
+- `output_guard.py` — Prompt/secret leak detection (with gated Jev checks) and personal PII masking.
+- `refusal.py` — Isolated short refusal generation (`<= 200` chars) for `out_of_scope` and `unauthorized_data_request` verdicts.
 - `rate_limit.py` — In-memory request rate limiting.
 
 Guardrails should be applied at the boundaries of the application so all supported interfaces receive consistent protection.
