@@ -6,11 +6,19 @@ import asyncio
 import json
 import logging
 import random
+import time
 from collections import defaultdict
+from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+from src.eval.console import (
+    get_console,
+    render_build_header,
+    render_build_phase,
+    render_build_summary,
+)
 from src.eval.dataset import write_dataset
 from src.eval.models import DatasetSample, OpenRouterSettings
 from src.eval.openrouter import (
@@ -63,11 +71,24 @@ def build_dataset(
     settings = get_settings()
     qdrant = QdrantClient(url=settings.QDRANT_URL, api_key=settings.QDRANT_API_KEY)
     collection_name = collection or settings.QDRANT_COLLECTION_NAME
+    resolved_sample_size = _resolve_sample_size(sample_size, testset_size)
+    total_steps = 3 if capture_pipeline else 2
+    started = time.perf_counter()
 
+    render_build_header(
+        output_path=output_path,
+        testset_size=testset_size,
+        sample_size=resolved_sample_size,
+        collection=collection_name,
+        capture_pipeline=capture_pipeline,
+        seed=seed,
+    )
+
+    render_build_phase(1, total_steps, "Sampling chunks", f"collection={collection_name}")
     chunks = sample_chunks(
         qdrant,
         collection_name,
-        sample_size=_resolve_sample_size(sample_size, testset_size),
+        sample_size=resolved_sample_size,
         per_document_limit=per_document_limit,
         seed=seed,
     )
@@ -77,16 +98,42 @@ def build_dataset(
 
     usage = Usage()
     client = OpenRouterClient(openrouter or default_openrouter_settings(), usage)
+    render_build_phase(
+        2,
+        total_steps,
+        "Generating testset",
+        f"{testset_size} samples from {len(chunks)} chunks",
+    )
     samples = _generate_samples(chunks, client, settings, testset_size, dataset_version)
 
+    written_responses_path: Path | None = None
     if capture_pipeline:
+        render_build_phase(
+            3,
+            total_steps,
+            "Capturing pipeline responses",
+            f"{len(samples)} samples",
+        )
         samples, responses = asyncio.run(_capture_pipeline(samples, usage))
-        path = responses_path or default_responses_path(output_path)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(responses, indent=2, ensure_ascii=False), encoding="utf-8")
-        logger.info("Wrote pipeline responses for %d samples to %s", len(responses), path)
+        written_responses_path = responses_path or default_responses_path(output_path)
+        written_responses_path.parent.mkdir(parents=True, exist_ok=True)
+        written_responses_path.write_text(
+            json.dumps(responses, indent=2, ensure_ascii=False), encoding="utf-8"
+        )
+        logger.debug(
+            "Wrote pipeline responses for %d samples to %s", len(responses), written_responses_path
+        )
 
     write_dataset(output_path, samples)
+    pipeline_failures = sum(1 for sample in samples if sample.metadata.get("pipeline_failure"))
+    render_build_summary(
+        sample_count=len(samples),
+        output_path=output_path,
+        responses_path=written_responses_path,
+        pipeline_failures=pipeline_failures,
+        usage=usage.as_dict(),
+        duration_seconds=time.perf_counter() - started,
+    )
     return samples
 
 
@@ -209,7 +256,14 @@ def _generate_samples(
         testset_size,
         len(documents),
     )
-    with Heartbeat(f"RAGAS testset generation ({testset_size} samples)"):
+    # Avoid colliding with RAGAS tqdm bars on an interactive terminal; keep the periodic
+    # heartbeat only in captured/non-TTY consoles where tqdm bars collapse.
+    heartbeat_ctx = (
+        nullcontext()
+        if get_console().is_terminal
+        else Heartbeat(f"RAGAS testset generation ({testset_size} samples)")
+    )
+    with heartbeat_ctx:
         testset = generator.generate_with_langchain_docs(documents, testset_size=testset_size)
 
     doc_ids_by_text = {

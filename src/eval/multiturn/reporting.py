@@ -11,12 +11,14 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+from src.eval.citation_eval import aggregate_citation_audits
 from src.eval.models import RunContext, resolve_output_dir, resolve_output_formats
 from src.eval.multiturn.models import (
     ConversationResult,
     MultiTurnEvaluationConfig,
     TurnResult,
 )
+from src.eval.reporting import render_citation_summary_markdown
 
 logger = logging.getLogger(__name__)
 
@@ -117,7 +119,7 @@ def write_multiturn_report(
         _write_turns_csv(report, paths["csv"])
     if "markdown" in paths:
         _atomic_write_text(paths["markdown"], render_multiturn_markdown(report))
-    logger.info(
+    logger.debug(
         "Wrote multi-turn report artifacts: %s", ", ".join(str(path) for path in paths.values())
     )
     return paths
@@ -146,7 +148,7 @@ def aggregate_multiturn_scores(
 
     # Primary unified view used by compare-multiturn: conversation metrics + macro turn metrics.
     primary = dict(sorted({**conv_metrics, **turn_macro}.items()))
-    return {
+    summary: dict[str, Any] = {
         "conversation_count": len(results),
         "turn_count": len(all_turns),
         "conversation_metrics": conv_metrics,
@@ -154,6 +156,10 @@ def aggregate_multiturn_scores(
         "turn_metrics_micro": turn_micro,
         "metrics": primary,
     }
+    audits = [turn.citation_audit for turn in all_turns if turn.citation_audit is not None]
+    if audits:
+        summary["citation_summary"] = aggregate_citation_audits(audits)
+    return summary
 
 
 def multiturn_breakdown(
@@ -285,6 +291,10 @@ def render_multiturn_markdown(report: dict[str, Any]) -> str:
                 ],
             ),
         ]
+
+    citation_summary = agg.get("citation_summary")
+    if isinstance(citation_summary, dict):
+        lines.extend(render_citation_summary_markdown(citation_summary))
 
     primary_metrics = list(agg["metrics"])
     for field, groups in report["breakdown"]["conversation"].items():
@@ -444,7 +454,7 @@ def _conversation_record(result: ConversationResult) -> dict[str, Any]:
 
 
 def _turn_record(turn: TurnResult) -> dict[str, Any]:
-    return {
+    record: dict[str, Any] = {
         "turn_index": turn.turn_index,
         "user_input": turn.turn.user_input,
         "standalone_query": turn.turn.standalone_query,
@@ -465,6 +475,9 @@ def _turn_record(turn: TurnResult) -> dict[str, Any]:
         "failures": dict(turn.failures),
         "metadata": dict(turn.turn.metadata),
     }
+    if turn.citation_audit is not None:
+        record["citation_audit"] = turn.citation_audit
+    return record
 
 
 def _collect_conversation_columns(

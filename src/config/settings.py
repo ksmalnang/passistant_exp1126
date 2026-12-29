@@ -166,6 +166,13 @@ class Settings(BaseSettings):
             "OpenRouter provider endpoints for RAGAS embeddings; empty inherits EMBEDDING_PROVIDER"
         ),
     )
+    CITATION_LLM_MODEL: str = Field(
+        default="",
+        description=(
+            "Optional LLM model override for citation entailment judge "
+            "(falls back to RAGAS_LLM_MODEL, then LLM_MODEL)"
+        ),
+    )
 
     # --- GLM-4 OCR Configuration (Zhipu AI) ---
     ZHIPU_API_KEY: Optional[str] = Field(default=None, description="Zhipu AI API key for GLM-4 OCR")

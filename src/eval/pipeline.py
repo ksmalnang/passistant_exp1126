@@ -9,6 +9,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from src.eval.console import RunTracker, reapply_eval_logging
 from src.eval.models import DatasetSample, SampleResult
 from src.eval.openrouter import (
     Usage,
@@ -16,7 +17,6 @@ from src.eval.openrouter import (
     is_insufficient_credits_error,
     is_insufficient_credits_text,
 )
-from src.eval.progress import Progress
 
 logger = logging.getLogger(__name__)
 
@@ -120,13 +120,18 @@ class LivePipeline:
 
     async def run(self, samples: list[DatasetSample]) -> list[SampleResult]:
         self.initialize(generate_responses=True)
-        progress = Progress(len(samples), "pipeline")
         results: list[SampleResult] = []
-        for sample in samples:
-            try:
-                results.append(await self.run_one(sample, generate_responses=True))
-            finally:
-                progress.advance(sample.id)
+        with RunTracker(len(samples), "capture", usage=self._usage) as tracker:
+            for sample in samples:
+                started = time.perf_counter()
+                result = await self.run_one(sample, generate_responses=True)
+                results.append(result)
+                tracker.record_capture(
+                    sample.id,
+                    elapsed=time.perf_counter() - started,
+                    context_count=len(result.retrieved_contexts),
+                    failure=result.failures.get("pipeline"),
+                )
         return results
 
     async def run_one(
@@ -146,7 +151,7 @@ class LivePipeline:
         except Exception as exc:
             if self._on_credits_exhausted is not None and is_insufficient_credits_error(exc):
                 self._on_credits_exhausted(str(exc))
-            logger.warning(
+            logger.debug(
                 "Pipeline failed for %s after %.1fs: %s",
                 sample.id,
                 time.perf_counter() - started_at,
@@ -211,6 +216,7 @@ class LivePipeline:
                 citation_builder=self._citation_builder,
                 llm_provider=provider,
             )
+        reapply_eval_logging()
 
     async def _run_sample(
         self,

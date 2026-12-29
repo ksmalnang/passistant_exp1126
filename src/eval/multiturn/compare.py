@@ -24,6 +24,7 @@ from src.eval.compare import (
     _table,
     repo_root,
 )
+from src.eval.console import render_sweep_banner
 from src.eval.models import DEFAULT_OUTPUT_FORMATS, resolve_output_dir, resolve_output_formats
 from src.eval.multiturn.reporting import EVALUATION_TYPE
 
@@ -176,7 +177,7 @@ def write_multiturn_comparison(
         )
     if "csv" in paths:
         _write_csv(comparison, paths["csv"])
-    logger.info(
+    logger.debug(
         "Wrote multi-turn comparison artifacts: %s",
         ", ".join(str(path) for path in paths.values()),
     )
@@ -197,7 +198,8 @@ def sweep_multiturn_strategies(
     output_dir = output_dir if output_dir.is_absolute() else root / output_dir
 
     report_paths: list[Path] = []
-    for strategy in strategies:
+    total_strategies = len(strategies)
+    for index, strategy in enumerate(strategies, start=1):
         strategy_dir = output_dir / strategy
         run_name = f"{datetime.now(UTC):%Y%m%d_%H%M%S}_{dataset.stem}_{strategy}"
         command = [
@@ -215,7 +217,7 @@ def sweep_multiturn_strategies(
             run_name,
             *extra_args,
         ]
-        logger.info("Sweeping multi-turn strategy=%s -> %s", strategy, run_name)
+        render_sweep_banner(index, total_strategies, strategy, run_name, multi_turn=True)
         subprocess.run(
             command,
             cwd=root,

@@ -8,7 +8,13 @@ import pytest
 from scripts.rag_evaluation import load_cases
 from src.eval.dataset import load_dataset
 
-PACK = Path(__file__).resolve().parents[3] / "experiments" / "rag_evaluation"
+PACK = (
+    Path(__file__).resolve().parents[3]
+    / "experiments"
+    / "rag_evaluation"
+    / "archive"
+    / "sample_pack_nov2026"
+)
 
 
 def test_example_splits_and_scenarios() -> None:

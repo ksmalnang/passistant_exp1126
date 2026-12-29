@@ -14,6 +14,19 @@ DEFAULT_OCR_CACHE_DIR = Path("data/processed/ocr_cache")
 DEFAULT_CONCURRENCY = 4
 RAGAS_METRIC_NAMES = ("faithfulness", "context_recall", "factual_correctness")
 ALL_METRIC_NAMES = (*RAGAS_METRIC_NAMES, "passage_recall")
+CITATION_VALIDITY_METRIC = "citation_validity"
+CITATION_ENTAILMENT_METRIC_NAMES = (
+    "citation_recall",
+    "citation_precision",
+    "citation_f1",
+    "alce_citation_recall",
+    "alce_citation_precision",
+    "alce_citation_f1",
+)
+CITATION_METRIC_NAMES = (CITATION_VALIDITY_METRIC, *CITATION_ENTAILMENT_METRIC_NAMES)
+SINGLE_TURN_METRIC_NAMES = (*ALL_METRIC_NAMES, *CITATION_METRIC_NAMES)
+SINGLE_TURN_METRIC_ALIASES = ("ragas", "all", "citation", "citation_entailment")
+SINGLE_TURN_METRIC_CHOICES = (*SINGLE_TURN_METRIC_NAMES, *SINGLE_TURN_METRIC_ALIASES)
 OUTPUT_FORMAT_NAMES = ("json", "csv", "markdown")
 DEFAULT_OUTPUT_FORMATS = ("json",)
 
@@ -94,7 +107,9 @@ class SampleResult:
     retrieved_contexts: list[str]
     retrieved_chunks: list[dict[str, Any]] = field(default_factory=list)
     scores: dict[str, float] = field(default_factory=dict)
+    skipped: dict[str, str] = field(default_factory=dict)
     failures: dict[str, str] = field(default_factory=dict)
+    citation_audit: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)

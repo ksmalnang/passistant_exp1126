@@ -43,9 +43,12 @@ def append_checkpoint(
         "retrieved_contexts": list(result.retrieved_contexts),
         "retrieved_chunks": list(result.retrieved_chunks),
         "scores": dict(result.scores),
+        "skipped": dict(result.skipped),
         "failures": dict(result.failures),
         "scored": scored,
     }
+    if result.citation_audit is not None:
+        record["citation_audit"] = result.citation_audit
     if usage is not None:
         record["run_usage"] = usage
     with open(path, "a", encoding="utf-8") as handle:
@@ -107,16 +110,20 @@ def _load_report_as_checkpoint(
         has_retryable_metric_failure = bool(response_text.strip()) and any(
             reason != "Empty response" for reason in failures.values()
         )
-        records[sample["id"]] = {
+        entry: dict[str, Any] = {
             "id": sample["id"],
             "user_input": sample.get("user_input", ""),
             "response": response_text,
             "retrieved_contexts": list(sample.get("retrieved_contexts") or []),
             "retrieved_chunks": list(sample.get("retrieved_chunks") or []),
             "scores": dict(sample.get("scores") or {}),
+            "skipped": dict(sample.get("skipped") or {}),
             "failures": dict(failures),
             "scored": not has_retryable_metric_failure,
         }
+        if isinstance(sample.get("citation_audit"), dict):
+            entry["citation_audit"] = sample["citation_audit"]
+        records[sample["id"]] = entry
     usage = payload.get("usage")
     return records, usage if isinstance(usage, dict) else None
 
@@ -141,11 +148,14 @@ def validate_checkpoint_samples(
 
 def result_from_checkpoint(sample: DatasetSample, record: dict[str, Any]) -> SampleResult:
     """Reconstruct a SampleResult from a checkpoint row."""
+    raw_audit = record.get("citation_audit")
     return SampleResult(
         sample=sample,
         response=str(record.get("response") or ""),
         retrieved_contexts=[str(text) for text in (record.get("retrieved_contexts") or [])],
         retrieved_chunks=list(record.get("retrieved_chunks") or []),
         scores={str(k): float(v) for k, v in (record.get("scores") or {}).items()},
+        skipped={str(k): str(v) for k, v in (record.get("skipped") or {}).items()},
         failures={str(k): str(v) for k, v in (record.get("failures") or {}).items()},
+        citation_audit=dict(raw_audit) if isinstance(raw_audit, dict) else None,
     )

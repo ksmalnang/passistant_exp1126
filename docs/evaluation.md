@@ -31,6 +31,7 @@ capture serta penilaian manual.
   - [sweep](#sweep)
 - [Artefak Output](#artefak-output)
 - [Membandingkan Strategi Retrieval](#membandingkan-strategi-retrieval)
+- [Evaluasi Sitasi](#evaluasi-sitasi)
 - [Evaluasi Multi-Turn](#evaluasi-multi-turn)
 - [Environment Variables](#environment-variables)
 - [Struktur Kode](#struktur-kode)
@@ -59,6 +60,11 @@ uv run python -m src.eval <command> [options]
 | `evaluate-multiturn` | Menjalankan dan menilai percakapan multi-turn (per-turn RAG + `MultiTurnSample`) |
 | `compare-multiturn` | Menggabungkan beberapa laporan evaluasi multi-turn lintas strategi |
 | `sweep-multiturn` | Menjalankan `evaluate-multiturn --mode live` per strategi lalu membandingkannya |
+
+Semua subcommand mendukung opsi kontrol log console:
+- Default menampilkan tampilan Rich terstruktur (header run, live progress bar + ETA & biaya, baris hasil per sampel/turn, serta ringkasan akhir & diagnostik kegagalan/skor terendah) sambil membungkam log third-party (`httpx`, `qdrant_client`, `ragas`, dll.) dan log `INFO` internal pipeline; otomatis turun ke plain-text rapi saat non-TTY / piped / `NO_COLOR`.
+- `-v` / `--verbose`: membuka log internal pipeline secara rinci.
+- `-q` / `--quiet`: menyembunyikan progress live dan hanya menampilkan ringkasan akhir serta error.
 
 ---
 
@@ -207,6 +213,9 @@ otomatis apabila direktori OCR cache (`data/processed/ocr_cache`) tersedia (atau
 | `context_recall` | LLM judge (OpenRouter) | `user_input`, `retrieved_contexts`, `reference` |
 | `factual_correctness(mode=f1)` | LLM judge (OpenRouter) | `response`, `reference` |
 | `passage_recall` | Deterministik (tanpa LLM, 0 biaya) | `reference_contexts`, `retrieved_contexts` / `retrieved_chunks`, OCR cache |
+| `citation_validity` | Deterministik (tanpa LLM, 0 biaya; opt-in) | `response` (marker `[k]`), `retrieved_contexts` |
+| `citation_recall`, `citation_precision`, `citation_f1` | LLM judge (Qian et al. `arXiv:2410.11217v1`; opt-in) | `response` (marker `[k]`), `retrieved_contexts` |
+| `alce_citation_recall`, `alce_citation_precision`, `alce_citation_f1` | LLM judge (ALCE Strict baseline; opt-in) | `response` (marker `[k]`), `retrieved_contexts` |
 
 Metrik RAGAS dinilai oleh LLM judge dari OpenRouter (`Faithfulness` dan `ContextRecall` memakai
 `max_retries=3`; `FactualCorrectness(mode="f1")` memakai `atomicity="low", coverage="high"` agar
@@ -226,11 +235,12 @@ hilang dari laporan.
 
 ### validate
 
-Memvalidasi seluruh baris testset dan menampilkan statistik (jumlah sampel, cakupan reference
-context, sebaran metadata):
+Memvalidasi seluruh baris testset dan menampilkan statistik ringkas (jumlah sampel, cakupan
+reference context, sebaran metadata) dalam tabel console (tambahkan `--json` untuk output JSON mentah):
 
 ```bash
 uv run ragas-eval validate --dataset testset.jsonl
+uv run ragas-eval validate --dataset testset.jsonl --json
 ```
 
 Baris dengan JSON rusak, field wajib hilang, atau metadata bertipe salah akan dilaporkan
@@ -260,6 +270,7 @@ uv run ragas-eval build-dataset --output testset.jsonl --testset-size 20
 | `--dataset-version` | `v1` | Nilai `metadata.dataset_version` |
 | `--seed` | `42` | Seed sampling chunk |
 | `--min-interval`, `--jitter`, `--max-retries`, `--backoff` | `0.3`, `0.15`, `6`, `2.0` | Kontrol pacing/retry OpenRouter (tidak dibaca dari `.env`) |
+| `-v`/`--verbose`, `-q`/`--quiet` | normal | Tingkat detail log console (juga tersedia pada seluruh subcommand `ragas-eval` dan diteruskan oleh `sweep`) |
 
 Metadata yang diisi generator: `question_type` dari jenis synthesizer RAGAS
 (`single_hop` → `simple`, `multi_hop` → `multi_doc`), `answerable: true`,
@@ -329,13 +340,14 @@ uv run ragas-eval evaluate --dataset testset.jsonl --mode live --resume src/eval
 | `--resume` | — | Path `.checkpoint.jsonl` atau laporan `.json` untuk melanjutkan run yang terhenti / mengulang sampel `failures.pipeline` |
 | `--output-dir` | `src/eval/reports/<dataset>/<strategy>` | Direktori laporan (otomatis membuat subfolder nama dataset & strategi saat memakai root `src/eval/reports`) |
 | `--concurrency` | `4` | Jumlah sampel yang diproses dan dinilai secara paralel (`1` untuk sekuensial ketat) |
-| `--metrics` | `all` jika OCR cache ada, selain itu `ragas` | Pilih metrik: `faithfulness`, `context_recall`, `factual_correctness`, `passage_recall`, `ragas`, `all` |
+| `--metrics` | `all` jika OCR cache ada, selain itu `ragas` | Pilih metrik: `faithfulness`, `context_recall`, `factual_correctness`, `passage_recall`, `citation_validity`, `citation_recall`, `citation_precision`, `citation_f1`, `alce_citation_recall`, `alce_citation_precision`, `alce_citation_f1`, `ragas`, `all`, `citation`, `citation_entailment` |
 | `--ocr-cache` | `data/processed/ocr_cache` | Direktori cache OCR untuk menghitung `passage_recall` |
 | `--corpus` | — | Opsional: `corpus.json` untuk membatasi `document_id` yang dimuat dari OCR cache |
 | `--formats` | `json` | Format output yang ditulis: `json`, `csv`, `markdown`, `all` (`json` selalu ditulis) |
 | `--strategy` | dari `.env` | Override `RETRIEVAL_STRATEGY` untuk run ini |
 | `--top-k` | dari `.env` | Override `RETRIEVAL_TOP_K` |
 | `--min-interval`, `--jitter`, `--max-retries`, `--backoff` | `0.3`, `0.15`, `6`, `2.0` | Kontrol pacing/retry OpenRouter (tidak dibaca dari `.env`) |
+| `-v`/`--verbose`, `-q`/`--quiet` | normal | Tingkat detail log console (juga tersedia pada seluruh subcommand `ragas-eval` dan diteruskan oleh `sweep`) |
 
 `--strategy` dan `--top-k` di-set sebelum konfigurasi aplikasi dibaca, jadi keduanya benar-benar
 mengubah retrieval untuk run tersebut.
@@ -520,6 +532,41 @@ berada di `.tmp_probe/chunking_comparison/`; panggilan API tetap dapat berbayar.
 
 ---
 
+## Evaluasi Sitasi
+
+Evaluasi sitasi bersifat **opt-in** (berjalan di jalur single-turn `evaluate`/`compare`/`sweep` maupun multi-turn `evaluate-multiturn`/`compare-multiturn`/`sweep-multiturn`) untuk mengukur kualitas atribusi marker sitasi inline (`[1]`, `[2]`, ...) tanpa mengubah biaya default run RAGAS lama.
+
+Metodologi menggabungkan:
+1. **Qian et al. (2024), *On the Capacity of Citation Generation by Large Language Models* (`arXiv:2410.11217v1`)**:
+   - `citation_recall` (*Lenient Recall*): statement tanpa sitasi yang tidak di-entail gabungan seluruh konteks (`concat(C_all)`) — seperti kalimat transisi atau aturan *Course Code Reference* — dikecualikan dari penyebut Recall.
+   - `citation_precision` (*Comprehensive Precision*): sitasi $c_{ij}$ relevan jika mendukung $s_i$ sendiri ($\phi(c_{ij}, s_i) = 1$) atau bersama subset sitasi lain yang belum mendukung $s_i$ menjadi mendukung $s_i$.
+   - `citation_f1`: harmonic mean dari `citation_recall` dan `citation_precision`.
+2. **ALCE Strict Baseline (Gao et al., 2023)**: `alce_citation_recall`, `alce_citation_precision`, dan `alce_citation_f1` dihitung dari matriks entailment $\phi$ yang sama (0 biaya tambahan) agar trade-off *conciseness* vs *comprehensiveness* terlihat berdampingan.
+3. **Verdict 3-Kelas AttrScore (Yue et al., 2023)**: setiap cek entailment mengembalikan `supported`, `unsupported`, atau `contradicted` beserta alasan singkat, menghasilkan `contradiction_rate` pada level statement maupun pasangan sitasi.
+4. **Cek Struktural Deterministik (`citation_validity`, 0 biaya API)**: memverifikasi apakah seluruh marker `[k]` berada pada rentang `1..len(retrieved_contexts)` dan mendeteksi sitasi halusinasi saat konteks kosong atau `answerable: false`.
+
+Segmentasi respons bersifat deterministik dan sadar Markdown/Bahasa Indonesia: melindungi singkatan & angka akademik (`SITU 2.0`, `s.d.`, `No.`, `S.T.`, `3.50`), mengelompokkan daftar bullet yang hanya menaruh sitasi di akhir blok (sesuai aturan prompt PASsistant), serta menjaga kalimat prosa terpisah agar *missing inline citation* tetap terukur.
+
+Laporan `.json` menyimpan skor macro per sampel/turn di `scores` (otomatis masuk `compare`/`sweep` & CSV), ringkasan **dataset-level micro** (sesuai definisi paper) dan distribusi 3-kelas di `aggregate.citation_summary` (ikut dirender di `.md` dan console), serta trace per statement/sitasi di `citation_audit`.
+
+```bash
+# Cek validitas ID sitasi deterministik (0 biaya API, offline tanpa API key) pada laporan lama
+uv run ragas-eval evaluate \
+  --dataset testset.jsonl --mode fixture --fixture report_lama.json \
+  --metrics citation_validity --formats all
+
+# Evaluasi sitasi penuh (Qian + ALCE + AttrScore + validity) dari laporan lama tanpa jalankan Qdrant
+uv run ragas-eval evaluate \
+  --dataset testset.jsonl --mode fixture --fixture report_lama.json \
+  --metrics citation --formats all
+
+# Gabungkan RAGAS + passage_recall + sitasi sekaligus (single-turn atau multi-turn)
+uv run ragas-eval evaluate-multiturn \
+  --dataset multiturn.jsonl --mode live --metrics all citation --formats all
+```
+
+---
+
 ## Evaluasi Multi-Turn
 
 Evaluasi multi-turn menjalankan percakapan *scripted* secara berurutan dalam satu sesi melalui
@@ -609,6 +656,7 @@ uv run ragas-eval compare-multiturn report_sim.json report_rrf.json report_reran
 | `LLM_PROVIDER` | — | Batasi model utama ke endpoint provider OpenRouter tertentu (mis. `baidu/fp8`), dipisah koma; kosong memakai routing bawaan |
 | `QUERY_REWRITE_PROVIDER` | — | Batasi model query-rewrite ke endpoint provider-nya sendiri; kosong memakai routing bawaan |
 | `RAGAS_LLM_MODEL` | `LLM_MODEL` | Model judge RAGAS |
+| `CITATION_LLM_MODEL` | `RAGAS_LLM_MODEL` → `LLM_MODEL` | Override opsional model judge khusus entailment sitasi |
 | `RAGAS_EMBEDDING_MODEL` | `EMBEDDING_MODEL` | Model embedding untuk metrik yang butuh embedding |
 | `RAGAS_LLM_PROVIDER` | ikut `LLM_PROVIDER` | Override provider OpenRouter untuk judge & generator RAGAS |
 | `RAGAS_EMBEDDING_PROVIDER` | ikut `EMBEDDING_PROVIDER` | Override provider OpenRouter untuk embedding RAGAS |
@@ -638,9 +686,11 @@ src/eval/
 ├── models.py            # Tipe data testset, hasil, config, run context
 ├── dataset.py           # Baca/validasi/tulis JSONL + statistik
 ├── checkpoint.py        # Checkpoint append-only JSONL dan pemulihan --resume
+├── citation_eval.py     # Evaluasi sitasi (Qian 2410.11217v1, ALCE, AttrScore, validity)
 ├── citations.py         # Verifikasi kutipan reference_contexts terhadap korpus Qdrant
 ├── retrieval_recall.py  # Perhitungan deterministic passage recall berbasis span OCR
 ├── progress.py          # Logging progres [i/n] dan heartbeat generasi testset
+├── console.py           # Tampilan Rich console, live progress bar, diagnostik, dan noise control logging
 ├── generate.py          # Sampling chunk + generate testset + sidecar responses
 ├── openrouter.py        # Transport OpenRouter + adaptor LLM/embedding RAGAS
 ├── pipeline.py          # Jalankan pipeline live atau baca file responses

@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 from typing import Any
 
+from src.eval.citation_eval import aggregate_citation_audits
 from src.eval.models import (
     EvaluationConfig,
     RunContext,
@@ -61,10 +62,14 @@ def build_report(
     }
     if context.stop_reason:
         run_info["stop_reason"] = context.stop_reason
+    aggregate = aggregate_scores(results)
+    audits = [result.citation_audit for result in results if result.citation_audit is not None]
+    if audits:
+        aggregate["citation_summary"] = aggregate_citation_audits(audits)
     return {
         "schema_version": SCHEMA_VERSION,
         "run": run_info,
-        "aggregate": aggregate_scores(results),
+        "aggregate": aggregate,
         "breakdown": metadata_breakdown(results),
         "usage": usage,
         "samples": [_sample_record(result) for result in results],
@@ -101,7 +106,7 @@ def write_report(
         _write_samples_csv(report, paths["csv"])
     if "markdown" in paths:
         _atomic_write_text(paths["markdown"], render_markdown(report))
-    logger.info("Wrote report artifacts: %s", ", ".join(str(path) for path in paths.values()))
+    logger.debug("Wrote report artifacts: %s", ", ".join(str(path) for path in paths.values()))
     return paths
 
 
@@ -122,7 +127,7 @@ def aggregate_scores(results: list[SampleResult]) -> dict[str, Any]:
         {
             metric
             for result in results
-            for metric in (*result.scores, *result.failures)
+            for metric in (*result.scores, *result.skipped, *result.failures)
             if metric not in _NON_METRIC_FAILURES
         }
     )
@@ -189,6 +194,10 @@ def render_markdown(report: dict[str, Any]) -> str:
             ],
         ),
     ]
+
+    citation_summary = report["aggregate"].get("citation_summary")
+    if isinstance(citation_summary, dict):
+        lines.extend(render_citation_summary_markdown(citation_summary))
 
     for field, groups in report["breakdown"].items():
         lines += [
@@ -264,7 +273,7 @@ def _atomic_write_text(path: Path, content: str) -> None:
 
 
 def _sample_record(result: SampleResult) -> dict[str, Any]:
-    return {
+    record: dict[str, Any] = {
         "id": result.sample.id,
         "user_input": result.sample.user_input,
         "reference": result.sample.reference,
@@ -276,6 +285,93 @@ def _sample_record(result: SampleResult) -> dict[str, Any]:
         "failures": result.failures,
         "metadata": result.sample.metadata,
     }
+    if result.skipped:
+        record["skipped"] = dict(result.skipped)
+    if result.citation_audit is not None:
+        record["citation_audit"] = result.citation_audit
+    return record
+
+
+def render_citation_summary_markdown(summary: dict[str, Any]) -> list[str]:
+    """Render dataset-level micro citation quality and 3-way AttrScore summary tables."""
+    qian = summary.get("qian_micro") or {}
+    alce = summary.get("alce_micro") or {}
+    validity = summary.get("validity_micro") or {}
+    verdicts = summary.get("verdict_distribution") or {}
+    stmt_v = verdicts.get("statement_level") or {}
+    pair_v = verdicts.get("citation_pair_level") or {}
+
+    lines = [
+        "",
+        "## Citation summary (dataset-level micro)",
+    ]
+    if summary.get("evaluated_items"):
+        lines += [
+            "",
+            _table(
+                ["framework", "recall", "precision", "f1", "recalled/stmts", "relevant/cites"],
+                [
+                    [
+                        "Qian et al. (2024) Lenient",
+                        _number(qian.get("recall")),
+                        _number(qian.get("precision")),
+                        _number(qian.get("f1")),
+                        f"{qian.get('recalled_statements', 0)}/{qian.get('checkable_statements', 0)} "
+                        f"(excl={qian.get('excluded_statements', 0)})",
+                        f"{qian.get('relevant_citations', 0)}/{qian.get('total_citations', 0)}",
+                    ],
+                    [
+                        "ALCE (2023) Strict",
+                        _number(alce.get("recall")),
+                        _number(alce.get("precision")),
+                        _number(alce.get("f1")),
+                        f"{alce.get('recalled_statements', 0)}/{alce.get('total_statements', 0)}",
+                        f"{alce.get('relevant_citations', 0)}/{alce.get('total_citations', 0)}",
+                    ],
+                ],
+            ),
+        ]
+    lines += [
+        "",
+        f"- Structural validity (micro): {_number(validity.get('rate'))} "
+        f"({validity.get('valid_markers', 0)}/{validity.get('total_markers', 0)} valid markers, "
+        f"{validity.get('invalid_markers', 0)} out-of-range; "
+        f"empty-context clean={validity.get('empty_context_clean', 0)}, "
+        f"hallucinated={validity.get('empty_context_hallucinated', 0)})",
+    ]
+    if stmt_v.get("total") or pair_v.get("total"):
+        lines += [
+            "",
+            _table(
+                [
+                    "verdict scope",
+                    "supported",
+                    "unsupported",
+                    "contradicted",
+                    "total",
+                    "contradiction rate",
+                ],
+                [
+                    [
+                        "Statement (vs C_i)",
+                        str(stmt_v.get("supported", 0)),
+                        str(stmt_v.get("unsupported", 0)),
+                        str(stmt_v.get("contradicted", 0)),
+                        str(stmt_v.get("total", 0)),
+                        _number(stmt_v.get("contradiction_rate")),
+                    ],
+                    [
+                        "Citation pair (vs c_ij)",
+                        str(pair_v.get("supported", 0)),
+                        str(pair_v.get("unsupported", 0)),
+                        str(pair_v.get("contradicted", 0)),
+                        str(pair_v.get("total", 0)),
+                        _number(pair_v.get("contradiction_rate")),
+                    ],
+                ],
+            ),
+        ]
+    return lines
 
 
 def _metric_cell(entry: dict[str, Any], metric: str) -> str:

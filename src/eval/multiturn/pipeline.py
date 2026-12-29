@@ -10,6 +10,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
+from src.eval.console import reapply_eval_logging
 from src.eval.multiturn.models import (
     ConversationResult,
     ConversationSample,
@@ -171,7 +172,10 @@ def apply_multiturn_fixtures(
                     f"Fixture {conversation.id!r} turn {idx} question mismatch: "
                     f"fixture={recorded_question!r}, dataset={turn_sample.user_input!r}"
                 )
-            failures = {str(k): str(v) for k, v in (raw.get("failures") or {}).items()}
+            raw_failures = raw.get("failures") or {}
+            failures: dict[str, str] = {}
+            if isinstance(raw_failures, dict) and raw_failures.get("pipeline"):
+                failures["pipeline"] = str(raw_failures["pipeline"])
             if raw.get("error") and "pipeline" not in failures:
                 failures["pipeline"] = str(raw["error"])
             turn_results.append(
@@ -305,11 +309,16 @@ class MultiTurnLivePipeline:
         """Initialise shared retriever and LLM handles once per evaluation run."""
         if self._retriever is not None and self._response_llm is not None:
             return
+        # Pre-import src.agent once here because its module-level configure_logging()
+        # overwrites root logging; reapply_eval_logging() immediately restores eval settings.
+        import src.agent  # noqa: F401
         from src.clients.decision import get_decision_client
         from src.clients.llm import get_response_llm, get_rewrite_llm
         from src.config import get_settings
         from src.services.response_generation import CitationBuilder
         from src.utils.vector_store import VectorStoreTools
+
+        reapply_eval_logging()
 
         response_llm = get_response_llm()
         if response_llm is None:
@@ -366,7 +375,7 @@ class MultiTurnLivePipeline:
                 self._notify_credits_exhausted(turn_trace, str(raw_error))
 
             if raw_error:
-                logger.warning(
+                logger.debug(
                     "Multi-turn pipeline failed on %s turn %d after %.1fs: %s",
                     conversation.id,
                     idx,

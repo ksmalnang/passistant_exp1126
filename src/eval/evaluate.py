@@ -22,11 +22,22 @@ from src.eval.checkpoint import (
     result_from_checkpoint,
     validate_checkpoint_samples,
 )
+from src.eval.citation_eval import (
+    OpenRouterCitationVerifier,
+    evaluate_response_citations,
+    score_citation_validity,
+)
+from src.eval.console import RunTracker, reapply_eval_logging, render_run_header
 from src.eval.dataset import load_dataset
 from src.eval.models import (
     ALL_METRIC_NAMES,
+    CITATION_ENTAILMENT_METRIC_NAMES,
+    CITATION_METRIC_NAMES,
+    CITATION_VALIDITY_METRIC,
     DEFAULT_OCR_CACHE_DIR,
     RAGAS_METRIC_NAMES,
+    SINGLE_TURN_METRIC_CHOICES,
+    SINGLE_TURN_METRIC_NAMES,
     DatasetSample,
     EvaluationConfig,
     OpenRouterSettings,
@@ -36,6 +47,7 @@ from src.eval.models import (
     resolve_output_dir,
 )
 from src.eval.openrouter import (
+    InsufficientCreditsError,
     OpenRouterClient,
     OpenRouterEmbeddings,
     OpenRouterRagasLLM,
@@ -44,7 +56,6 @@ from src.eval.openrouter import (
     ragas_extra_body,
 )
 from src.eval.pipeline import LivePipeline, apply_fixtures, load_fixtures, strip_citations
-from src.eval.progress import Progress
 from src.eval.reporting import build_report, write_report
 from src.eval.retrieval_recall import load_ocr_sources, score_passage_recall
 
@@ -87,7 +98,15 @@ async def run_evaluation(
         include_passage_recall=config.ocr_cache_dir is not None,
     )
     ragas_metric_names = {name for name in selected_metrics if name in RAGAS_METRIC_NAMES}
+    selected_citation_metrics = tuple(
+        name for name in selected_metrics if name in CITATION_METRIC_NAMES
+    )
+    wants_citation = bool(selected_citation_metrics)
+    wants_citation_entailment = any(
+        name in CITATION_ENTAILMENT_METRIC_NAMES for name in selected_citation_metrics
+    )
     needs_ragas = bool(ragas_metric_names)
+    needs_responses = needs_ragas or wants_citation
     wants_passage_recall = "passage_recall" in selected_metrics
     ocr_sources = (
         load_ocr_sources(
@@ -140,24 +159,41 @@ async def run_evaluation(
     client: OpenRouterClient | None = None
     judge: OpenRouterRagasLLM | None = None
     embeddings: OpenRouterEmbeddings | None = None
-    if needs_ragas or config.mode == "live":
+    citation_verifier: OpenRouterCitationVerifier | None = None
+    needs_judge_client = needs_ragas or wants_citation_entailment
+    if needs_judge_client or config.mode == "live":
         client = OpenRouterClient(
             config.openrouter or default_openrouter_settings(),
             usage,
             stop_event=stop_event,
         )
-    judge_model = (
-        (settings.RAGAS_LLM_MODEL or settings.LLM_MODEL) if needs_ragas else "none (deterministic)"
-    )
+    ragas_judge_model = settings.RAGAS_LLM_MODEL or settings.LLM_MODEL
+    citation_judge_model = settings.CITATION_LLM_MODEL or ragas_judge_model
+    if needs_ragas and wants_citation_entailment:
+        judge_model = (
+            ragas_judge_model
+            if citation_judge_model == ragas_judge_model
+            else f"{ragas_judge_model} (citation: {citation_judge_model})"
+        )
+    elif needs_ragas:
+        judge_model = ragas_judge_model
+    elif wants_citation_entailment:
+        judge_model = citation_judge_model
+    else:
+        judge_model = "none (deterministic)"
     embedding_model = (
         (settings.RAGAS_EMBEDDING_MODEL or settings.EMBEDDING_MODEL)
         if (needs_ragas or config.mode == "live")
         else "none"
     )
     if needs_ragas and client is not None:
-        judge = OpenRouterRagasLLM(client, judge_model, extra_body=ragas_extra_body("llm"))
+        judge = OpenRouterRagasLLM(client, ragas_judge_model, extra_body=ragas_extra_body("llm"))
         embeddings = OpenRouterEmbeddings(
             client, embedding_model, extra_body=ragas_extra_body("embedding")
+        )
+    if wants_citation_entailment and client is not None:
+        citation_verifier = OpenRouterCitationVerifier(
+            client, citation_judge_model, extra_body=ragas_extra_body("llm")
         )
 
     needs_live_pipeline = config.mode == "live" and any(
@@ -167,118 +203,175 @@ async def run_evaluation(
         LivePipeline(
             usage=usage,
             on_credits_exhausted=client.mark_credits_exhausted if client is not None else None,
-            **({} if needs_ragas else {"generate_responses": False}),
+            **({} if needs_responses else {"generate_responses": False}),
         )
         if needs_live_pipeline
         else None
     )
     if live_pipeline is not None:
         live_pipeline.initialize()
+        reapply_eval_logging()
+
+    pipeline_model = settings.LLM_MODEL if (config.mode == "live" and needs_responses) else "none"
+    resumed_scored = sum(
+        1
+        for sample in samples
+        if _is_cached_sample_complete(
+            resumed_records.get(sample.id),
+            selected_citation_metrics=selected_citation_metrics,
+            wants_citation_entailment=wants_citation_entailment,
+        )
+    )
+    render_run_header(
+        title="Evaluation",
+        run_name=resolved_name,
+        dataset_label=f"{config.dataset_path.name} ({len(samples)} samples)",
+        mode=config.mode,
+        strategy=settings.RETRIEVAL_STRATEGY,
+        top_k=settings.RETRIEVAL_TOP_K,
+        metrics=selected_metrics,
+        judge_model=judge_model,
+        pipeline_model=pipeline_model,
+        concurrency=config.concurrency,
+        output_dir=resolved_output_dir,
+        resumed_count=resumed_scored,
+        total_count=len(samples),
+    )
 
     completed_by_id: dict[str, SampleResult] = {}
     pending: list[DatasetSample] = []
-    progress = Progress(len(samples), "evaluate")
-    for sample in samples:
-        cached = resumed_records.get(sample.id)
-        if cached is not None and cached.get("scored"):
-            completed_by_id[sample.id] = result_from_checkpoint(sample, cached)
-            progress.advance(f"{sample.id} (resumed)")
-        else:
-            pending.append(sample)
-
-    worker_count = min(config.concurrency, len(pending))
-    if worker_count:
-        logger.info(
-            "Evaluating %d sample(s) with concurrency=%d metrics=%s",
-            len(pending),
-            worker_count,
-            ",".join(selected_metrics),
-        )
-    pending_iter = iter(pending)
-
-    async def _worker() -> None:
-        for sample in pending_iter:
-            if client is not None and client.credits_exhausted is not None:
-                return
-            if stop_event is not None and stop_event.is_set():
-                return
-
+    with RunTracker(len(samples), "evaluate", usage=usage) as tracker:
+        for sample in samples:
             cached = resumed_records.get(sample.id)
-            if cached is not None:
-                result = result_from_checkpoint(sample, cached)
-            elif live_pipeline is not None:
-                result = await live_pipeline.run_one(sample)
-                if client is not None and (
-                    client.credits_exhausted is not None
-                    or is_insufficient_credits_text(result.failures.get("pipeline", ""))
-                ):
-                    reason = client.credits_exhausted or result.failures["pipeline"]
-                    client.mark_credits_exhausted(reason)
+            if _is_cached_sample_complete(
+                cached,
+                selected_citation_metrics=selected_citation_metrics,
+                wants_citation_entailment=wants_citation_entailment,
+            ):
+                assert cached is not None
+                resumed_result = result_from_checkpoint(sample, cached)
+                completed_by_id[sample.id] = resumed_result
+                tracker.record_sample(resumed_result, resumed=True)
+            else:
+                pending.append(sample)
+
+        worker_count = min(config.concurrency, len(pending))
+        if worker_count:
+            logger.debug(
+                "Evaluating %d sample(s) with concurrency=%d metrics=%s",
+                len(pending),
+                worker_count,
+                ",".join(selected_metrics),
+            )
+        pending_iter = iter(pending)
+
+        async def _worker() -> None:
+            for sample in pending_iter:
+                if client is not None and client.credits_exhausted is not None:
                     return
-                if "pipeline" not in result.failures:
-                    append_checkpoint(checkpoint_path, result, scored=False, usage=usage.as_dict())
                 if stop_event is not None and stop_event.is_set():
                     return
-            else:
-                result = fixture_results[sample.id]
 
-            # Fresh metric objects per sample prevent RAGAS's finally-block from clearing
-            # metric.llm while another concurrent evaluation is still in flight.
-            sample_metrics = (
-                _applicable_metrics(sample, build_metrics(ragas_metric_names))
-                if needs_ragas
-                else []
-            )
-            if cached is not None and "pipeline" not in result.failures:
-                sample_metrics = [
-                    metric
-                    for metric in sample_metrics
-                    if _metric_column_name(metric) not in result.scores
-                ]
-            if "pipeline" in result.failures:
-                for metric in sample_metrics:
-                    result.failures[_metric_column_name(metric)] = "Skipped due to pipeline failure"
-                if wants_passage_recall:
-                    result.failures["passage_recall"] = "Skipped due to pipeline failure"
+                sample_started = time.perf_counter()
+                cached = resumed_records.get(sample.id)
+                if cached is not None:
+                    result = result_from_checkpoint(sample, cached)
+                elif live_pipeline is not None:
+                    result = await live_pipeline.run_one(sample)
+                    if client is not None and (
+                        client.credits_exhausted is not None
+                        or is_insufficient_credits_text(result.failures.get("pipeline", ""))
+                    ):
+                        reason = client.credits_exhausted or result.failures["pipeline"]
+                        client.mark_credits_exhausted(reason)
+                        return
+                    if "pipeline" not in result.failures:
+                        append_checkpoint(
+                            checkpoint_path, result, scored=False, usage=usage.as_dict()
+                        )
+                    if stop_event is not None and stop_event.is_set():
+                        return
+                else:
+                    result = fixture_results[sample.id]
+
+                # Fresh metric objects per sample prevent RAGAS's finally-block from clearing
+                # metric.llm while another concurrent evaluation is still in flight.
+                sample_metrics = (
+                    _applicable_metrics(sample, build_metrics(ragas_metric_names))
+                    if needs_ragas
+                    else []
+                )
+                if cached is not None and "pipeline" not in result.failures:
+                    sample_metrics = [
+                        metric
+                        for metric in sample_metrics
+                        if _metric_column_name(metric) not in result.scores
+                    ]
+                if "pipeline" in result.failures:
+                    for metric in sample_metrics:
+                        result.failures[_metric_column_name(metric)] = (
+                            "Skipped due to pipeline failure"
+                        )
+                    if wants_passage_recall:
+                        result.failures["passage_recall"] = "Skipped due to pipeline failure"
+                    for metric_name in selected_citation_metrics:
+                        result.failures[metric_name] = "Skipped due to pipeline failure"
+                    append_checkpoint(checkpoint_path, result, scored=True, usage=usage.as_dict())
+                    completed_by_id[sample.id] = result
+                    tracker.record_sample(result, elapsed=time.perf_counter() - sample_started)
+                    continue
+
+                if wants_passage_recall and (
+                    cached is None or "passage_recall" not in result.scores
+                ):
+                    pr_score, pr_failure = score_passage_recall(
+                        sample,
+                        result.retrieved_contexts,
+                        result.retrieved_chunks,
+                        ocr_sources,
+                    )
+                    if pr_failure is not None:
+                        result.failures["passage_recall"] = pr_failure
+                    elif pr_score is not None:
+                        result.failures.pop("passage_recall", None)
+                        result.scores["passage_recall"] = pr_score
+
+                if selected_citation_metrics and _needs_citation_scoring(
+                    result,
+                    selected_citation_metrics=selected_citation_metrics,
+                    wants_entailment=wants_citation_entailment,
+                ):
+                    aborted = await _score_sample_citations(
+                        result,
+                        selected_citation_metrics=selected_citation_metrics,
+                        wants_entailment=wants_citation_entailment,
+                        verifier=citation_verifier,
+                        client=client,
+                    )
+                    if aborted:
+                        return
+
+                if sample_metrics:
+                    assert judge is not None and embeddings is not None
+                    await _score_sample(result, sample_metrics, judge, embeddings)
+                    if client is not None and client.credits_exhausted is not None:
+                        logger.error(
+                            "Stopping evaluation: OpenRouter credits exhausted (%s)",
+                            client.credits_exhausted,
+                        )
+                        return
+                    if client is not None and client.interrupted:
+                        return
+
                 append_checkpoint(checkpoint_path, result, scored=True, usage=usage.as_dict())
                 completed_by_id[sample.id] = result
-                progress.advance(sample.id)
-                continue
+                tracker.record_sample(result, elapsed=time.perf_counter() - sample_started)
 
-            if wants_passage_recall and (cached is None or "passage_recall" not in result.scores):
-                pr_score, pr_failure = score_passage_recall(
-                    sample,
-                    result.retrieved_contexts,
-                    result.retrieved_chunks,
-                    ocr_sources,
-                )
-                if pr_failure is not None:
-                    result.failures["passage_recall"] = pr_failure
-                elif pr_score is not None:
-                    result.failures.pop("passage_recall", None)
-                    result.scores["passage_recall"] = pr_score
-
-            if sample_metrics:
-                assert judge is not None and embeddings is not None
-                await _score_sample(result, sample_metrics, judge, embeddings)
-                if client is not None and client.credits_exhausted is not None:
-                    logger.error(
-                        "Stopping evaluation: OpenRouter credits exhausted (%s)",
-                        client.credits_exhausted,
-                    )
-                    return
-                if client is not None and client.interrupted:
+                if stop_event is not None and stop_event.is_set():
                     return
 
-            append_checkpoint(checkpoint_path, result, scored=True, usage=usage.as_dict())
-            completed_by_id[sample.id] = result
-            progress.advance(sample.id)
-
-            if stop_event is not None and stop_event.is_set():
-                return
-
-    if worker_count:
-        await asyncio.gather(*(_worker() for _ in range(worker_count)))
+        if worker_count:
+            await asyncio.gather(*(_worker() for _ in range(worker_count)))
 
     completed = [completed_by_id[sample.id] for sample in samples if sample.id in completed_by_id]
     if client is not None and client.credits_exhausted is not None:
@@ -300,7 +393,9 @@ async def run_evaluation(
         top_k=settings.RETRIEVAL_TOP_K,
         judge_model=judge_model,
         embedding_model=embedding_model,
-        pipeline_model=settings.LLM_MODEL if (config.mode == "live" and needs_ragas) else "none",
+        pipeline_model=settings.LLM_MODEL
+        if (config.mode == "live" and needs_responses)
+        else "none",
         started_at=started_at,
         duration_seconds=time.perf_counter() - started,
         collection=collection,
@@ -312,7 +407,6 @@ async def run_evaluation(
     )
     report = build_report(resolved_config, completed, usage.as_dict(), context)
     write_report(report, resolved_config, checkpoint_path=keep_checkpoint)
-    _log_summary(report)
     return report
 
 
@@ -332,7 +426,7 @@ def resolve_metrics(
     *,
     include_passage_recall: bool,
 ) -> tuple[str, ...]:
-    """Expand metric selectors (`ragas`, `all`, or individual names) into canonical names."""
+    """Expand metric selectors (`ragas`, `all`, `citation`, or individual names) into canonical names."""
     if not selected:
         return ALL_METRIC_NAMES if include_passage_recall else RAGAS_METRIC_NAMES
 
@@ -342,16 +436,115 @@ def resolve_metrics(
             candidates = ALL_METRIC_NAMES
         elif raw == "ragas":
             candidates = RAGAS_METRIC_NAMES
-        elif raw in ALL_METRIC_NAMES:
+        elif raw == "citation":
+            candidates = CITATION_METRIC_NAMES
+        elif raw == "citation_entailment":
+            candidates = CITATION_ENTAILMENT_METRIC_NAMES
+        elif raw in SINGLE_TURN_METRIC_NAMES:
             candidates = (raw,)
         else:
             raise ValueError(
-                f"Unknown metric {raw!r}; choose from {', '.join((*ALL_METRIC_NAMES, 'ragas', 'all'))}"
+                f"Unknown metric {raw!r}; choose from {', '.join(SINGLE_TURN_METRIC_CHOICES)}"
             )
         for name in candidates:
             if name not in resolved:
                 resolved.append(name)
     return tuple(resolved)
+
+
+def _is_cached_sample_complete(
+    cached: dict[str, Any] | None,
+    *,
+    selected_citation_metrics: tuple[str, ...],
+    wants_citation_entailment: bool,
+) -> bool:
+    if cached is None or not cached.get("scored"):
+        return False
+    if not selected_citation_metrics:
+        return True
+    scores = cached.get("scores") or {}
+    skipped = cached.get("skipped") or {}
+    if any(m not in scores and m not in skipped for m in selected_citation_metrics):
+        return False
+    if wants_citation_entailment:
+        audit = cached.get("citation_audit")
+        if not isinstance(audit, dict):
+            return False
+    return True
+
+
+def _needs_citation_scoring(
+    result: SampleResult,
+    *,
+    selected_citation_metrics: tuple[str, ...],
+    wants_entailment: bool,
+) -> bool:
+    if any(m not in result.scores and m not in result.skipped for m in selected_citation_metrics):
+        return True
+    return wants_entailment and result.citation_audit is None
+
+
+async def _score_sample_citations(
+    result: SampleResult,
+    *,
+    selected_citation_metrics: tuple[str, ...],
+    wants_entailment: bool,
+    verifier: OpenRouterCitationVerifier | None,
+    client: OpenRouterClient | None,
+) -> bool:
+    """Evaluate citation metrics for one sample; returns True when the run should abort."""
+    raw_answerable = result.sample.metadata.get("answerable")
+    answerable = raw_answerable if isinstance(raw_answerable, bool) else None
+    try:
+        outcome = await evaluate_response_citations(
+            result.response,
+            result.retrieved_contexts,
+            verifier,
+            answerable=answerable,
+            compute_entailment=wants_entailment,
+        )
+    except InsufficientCreditsError:
+        logger.error(
+            "Stopping evaluation: OpenRouter credits exhausted (%s)",
+            client.credits_exhausted if client is not None else "credits exhausted",
+        )
+        return True
+    except InterruptedError:
+        return True
+    except Exception as exc:
+        if client is not None and client.credits_exhausted is not None:
+            return True
+        if client is not None and client.interrupted:
+            return True
+        if CITATION_VALIDITY_METRIC in selected_citation_metrics:
+            validity = score_citation_validity(
+                result.response, result.retrieved_contexts, answerable=answerable
+            )
+            if validity.score is not None:
+                result.failures.pop(CITATION_VALIDITY_METRIC, None)
+                result.skipped.pop(CITATION_VALIDITY_METRIC, None)
+                result.scores[CITATION_VALIDITY_METRIC] = validity.score
+            elif validity.skip_reason is not None:
+                result.failures.pop(CITATION_VALIDITY_METRIC, None)
+                result.skipped[CITATION_VALIDITY_METRIC] = validity.skip_reason
+        for metric_name in selected_citation_metrics:
+            if metric_name == CITATION_VALIDITY_METRIC:
+                continue
+            result.failures[metric_name] = str(exc)
+        return False
+
+    for metric_name in selected_citation_metrics:
+        if metric_name in outcome.scores:
+            result.failures.pop(metric_name, None)
+            result.skipped.pop(metric_name, None)
+            result.scores[metric_name] = outcome.scores[metric_name]
+        elif metric_name in outcome.skipped:
+            result.failures.pop(metric_name, None)
+            result.skipped[metric_name] = outcome.skipped[metric_name]
+        elif metric_name in outcome.failures:
+            result.failures[metric_name] = outcome.failures[metric_name]
+    result.citation_audit = outcome.audit
+    return bool(client is not None and (client.credits_exhausted is not None or client.interrupted))
 
 
 def build_metrics(names: Collection[str] | None = None) -> list[Any]:
@@ -513,15 +706,3 @@ def _index_info(settings: Any, *, require_nonempty: bool) -> tuple[str, int | No
     manifest_path = Path("data/processed/index_manifests") / f"{collection}.json"
     manifest = str(manifest_path) if manifest_path.is_file() else None
     return collection, points, manifest
-
-
-def _log_summary(report: dict[str, Any]) -> None:
-    metrics = report["aggregate"]["metrics"]
-    summary = " | ".join(
-        f"{metric}={entry['mean']:.3f} ({entry['scored']} scored)"
-        if entry["mean"] is not None
-        else f"{metric}=n/a ({entry['scored']} scored)"
-        for metric, entry in metrics.items()
-    )
-    logger.info("Aggregate scores: %s", summary or "none")
-    logger.info("Usage: %s", report["usage"])

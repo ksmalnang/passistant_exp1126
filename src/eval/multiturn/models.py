@@ -8,6 +8,8 @@ from pathlib import Path
 from typing import Any
 
 from src.eval.models import (
+    CITATION_ENTAILMENT_METRIC_NAMES,
+    CITATION_METRIC_NAMES,
     DEFAULT_CONCURRENCY,
     DEFAULT_OUTPUT_DIR,
     DEFAULT_OUTPUT_FORMATS,
@@ -41,10 +43,18 @@ DEFAULT_MULTITURN_ALL_METRIC_NAMES = (
 ALL_MULTITURN_METRIC_NAMES = (
     *TURN_RAGAS_METRIC_NAMES,
     "passage_recall",
+    *CITATION_METRIC_NAMES,
     *CONVERSATION_RAGAS_METRIC_NAMES,
     *EXPLICIT_GOAL_ACCURACY_METRIC_NAMES,
 )
-MULTITURN_METRIC_ALIASES = ("ragas_turn", "ragas_conversation", "ragas", "all")
+MULTITURN_METRIC_ALIASES = (
+    "ragas_turn",
+    "ragas_conversation",
+    "ragas",
+    "all",
+    "citation",
+    "citation_entailment",
+)
 MULTITURN_METRIC_CHOICES = (*ALL_MULTITURN_METRIC_NAMES, *MULTITURN_METRIC_ALIASES)
 
 TURN_METRIC_COLUMNS: dict[str, str] = {
@@ -52,6 +62,7 @@ TURN_METRIC_COLUMNS: dict[str, str] = {
     "context_recall": "context_recall",
     "factual_correctness": "factual_correctness(mode=f1)",
     "passage_recall": "passage_recall",
+    **{name: name for name in CITATION_METRIC_NAMES},
 }
 CONVERSATION_METRIC_COLUMNS: dict[str, str] = {
     "agent_goal_accuracy": "agent_goal_accuracy",
@@ -84,6 +95,10 @@ def resolve_multiturn_metrics(
             candidates = TURN_RAGAS_METRIC_NAMES
         elif raw == "ragas_conversation":
             candidates = CONVERSATION_RAGAS_METRIC_NAMES
+        elif raw == "citation":
+            candidates = CITATION_METRIC_NAMES
+        elif raw == "citation_entailment":
+            candidates = CITATION_ENTAILMENT_METRIC_NAMES
         elif raw in ALL_MULTITURN_METRIC_NAMES:
             candidates = (raw,)
         else:
@@ -137,6 +152,7 @@ class TurnResult:
     scores: dict[str, float] = field(default_factory=dict)
     skipped: dict[str, str] = field(default_factory=dict)
     failures: dict[str, str] = field(default_factory=dict)
+    citation_audit: dict[str, Any] | None = None
 
 
 @dataclass
@@ -150,6 +166,7 @@ class ConversationResult:
     scores: dict[str, float] = field(default_factory=dict)
     skipped: dict[str, str] = field(default_factory=dict)
     failures: dict[str, str] = field(default_factory=dict)
+    citation_audit: dict[str, Any] | None = None
 
 
 @dataclass

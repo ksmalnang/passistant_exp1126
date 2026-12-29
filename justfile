@@ -271,9 +271,9 @@ retrieval-smoke *args:
 # List available evaluation JSONL datasets with sample counts
 [group('eval')]
 eval-datasets:
-    @uv run python -c "import pathlib; roots = (pathlib.Path('tests/fixtures/eval'), pathlib.Path('experiments/rag_evaluation')); rows = [(p, sum(1 for ln in p.read_text(encoding='utf-8').splitlines() if ln.strip())) for r in roots if r.is_dir() for p in sorted(r.glob('*.jsonl'))]; [print(f'{n:4d} samples  {p.as_posix()}') for p, n in rows] if rows else print('No JSONL datasets found.')"
+    @uv run python -c "import pathlib; roots = (pathlib.Path('tests/fixtures/eval'), pathlib.Path('experiments/rag_evaluation/datasets')); rows = [(p, sum(1 for ln in p.read_text(encoding='utf-8').splitlines() if ln.strip())) for r in roots if r.is_dir() for p in sorted(r.glob('*.jsonl'))]; [print(f'{n:4d} samples  {p.as_posix()}') for p, n in rows] if rows else print('No JSONL datasets found.')"
 
-# Validate experiments/rag_evaluation pack offline (PDF hashes, pages, spans)
+# Validate archived sample_pack_nov2026 offline (requires matching corpus.json & OCR cache)
 [group('eval')]
 [no-exit-message]
 eval-pack-check *args:

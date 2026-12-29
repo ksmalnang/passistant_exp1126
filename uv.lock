@@ -1992,6 +1992,7 @@ eval = [
     { name = "openai" },
     { name = "ragas" },
     { name = "rapidfuzz" },
+    { name = "rich" },
 ]
 
 [package.metadata]
@@ -2019,6 +2020,7 @@ requires-dist = [
     { name = "ragas", marker = "extra == 'eval'", specifier = ">=0.4.3,<0.5" },
     { name = "rapidfuzz", marker = "extra == 'eval'", specifier = ">=3.9.0" },
     { name = "redis", specifier = ">=6.4.0" },
+    { name = "rich", marker = "extra == 'eval'", specifier = ">=13.0.0" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.7.0" },
     { name = "tenacity", specifier = ">=9.0.0" },
     { name = "tiktoken", specifier = ">=0.12.0" },

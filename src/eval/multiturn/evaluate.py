@@ -14,6 +14,12 @@ from pathlib import Path
 from typing import Any
 
 from src.eval.checkpoint import checkpoint_path_for, checkpoint_run_name
+from src.eval.citation_eval import (
+    OpenRouterCitationVerifier,
+    evaluate_response_citations,
+    score_citation_validity,
+)
+from src.eval.console import RunTracker, reapply_eval_logging, render_run_header
 from src.eval.evaluate import (
     _NON_METRIC_COLUMNS as _BASE_NON_METRIC_COLUMNS,
 )
@@ -25,6 +31,9 @@ from src.eval.evaluate import (
     default_openrouter_settings,
 )
 from src.eval.models import (
+    CITATION_ENTAILMENT_METRIC_NAMES,
+    CITATION_METRIC_NAMES,
+    CITATION_VALIDITY_METRIC,
     DEFAULT_OCR_CACHE_DIR,
     DatasetSample,
     RunContext,
@@ -61,6 +70,7 @@ from src.eval.multiturn.pipeline import (
 )
 from src.eval.multiturn.reporting import build_multiturn_report, write_multiturn_report
 from src.eval.openrouter import (
+    InsufficientCreditsError,
     OpenRouterClient,
     OpenRouterEmbeddings,
     OpenRouterRagasLLM,
@@ -69,7 +79,6 @@ from src.eval.openrouter import (
     ragas_extra_body,
 )
 from src.eval.pipeline import strip_citations
-from src.eval.progress import Progress
 from src.eval.retrieval_recall import load_ocr_sources, score_passage_recall
 
 logger = logging.getLogger(__name__)
@@ -106,6 +115,12 @@ async def run_multiturn_evaluation(
     )
     selected_turn_metrics = tuple(m for m in selected_metrics if m in TURN_METRIC_COLUMNS)
     selected_conv_metrics = tuple(m for m in selected_metrics if m in CONVERSATION_METRIC_COLUMNS)
+    selected_citation_metrics = tuple(
+        m for m in selected_turn_metrics if m in CITATION_METRIC_NAMES
+    )
+    wants_citation_entailment = any(
+        m in CITATION_ENTAILMENT_METRIC_NAMES for m in selected_citation_metrics
+    )
     needs_ragas = any(m in ALL_MULTITURN_RAGAS_METRIC_NAMES for m in selected_metrics)
     wants_passage_recall = "passage_recall" in selected_turn_metrics
 
@@ -162,24 +177,41 @@ async def run_multiturn_evaluation(
     client: OpenRouterClient | None = None
     judge: OpenRouterRagasLLM | None = None
     embeddings: OpenRouterEmbeddings | None = None
-    if needs_ragas or config.mode == "live":
+    citation_verifier: OpenRouterCitationVerifier | None = None
+    needs_judge_client = needs_ragas or wants_citation_entailment
+    if needs_judge_client or config.mode == "live":
         client = OpenRouterClient(
             config.openrouter or default_openrouter_settings(),
             usage,
             stop_event=stop_event,
         )
-    judge_model = (
-        (settings.RAGAS_LLM_MODEL or settings.LLM_MODEL) if needs_ragas else "none (deterministic)"
-    )
+    ragas_judge_model = settings.RAGAS_LLM_MODEL or settings.LLM_MODEL
+    citation_judge_model = settings.CITATION_LLM_MODEL or ragas_judge_model
+    if needs_ragas and wants_citation_entailment:
+        judge_model = (
+            ragas_judge_model
+            if citation_judge_model == ragas_judge_model
+            else f"{ragas_judge_model} (citation: {citation_judge_model})"
+        )
+    elif needs_ragas:
+        judge_model = ragas_judge_model
+    elif wants_citation_entailment:
+        judge_model = citation_judge_model
+    else:
+        judge_model = "none (deterministic)"
     embedding_model = (
         (settings.RAGAS_EMBEDDING_MODEL or settings.EMBEDDING_MODEL)
         if (needs_ragas or config.mode == "live")
         else "none"
     )
     if needs_ragas and client is not None:
-        judge = OpenRouterRagasLLM(client, judge_model, extra_body=ragas_extra_body("llm"))
+        judge = OpenRouterRagasLLM(client, ragas_judge_model, extra_body=ragas_extra_body("llm"))
         embeddings = OpenRouterEmbeddings(
             client, embedding_model, extra_body=ragas_extra_body("embedding")
+        )
+    if wants_citation_entailment and client is not None:
+        citation_verifier = OpenRouterCitationVerifier(
+            client, citation_judge_model, extra_body=ragas_extra_body("llm")
         )
 
     needs_live = config.mode == "live" and any(
@@ -195,89 +227,129 @@ async def run_multiturn_evaluation(
     )
     if live_pipeline is not None:
         live_pipeline.initialize()
+        reapply_eval_logging()
+
+    pipeline_model = settings.LLM_MODEL if config.mode == "live" else "none"
+    total_turns = sum(len(conv.turns) for conv in conversations)
+    resumed_scored = sum(
+        1
+        for conv in conversations
+        if _is_cached_conv_complete(
+            resumed_records.get(conv.id),
+            selected_citation_metrics=selected_citation_metrics,
+            wants_citation_entailment=wants_citation_entailment,
+        )
+    )
+    render_run_header(
+        title="Multi-Turn Evaluation",
+        run_name=resolved_name,
+        dataset_label=(
+            f"{config.dataset_path.name} ({len(conversations)} conversations, {total_turns} turns)"
+        ),
+        mode=config.mode,
+        strategy=settings.RETRIEVAL_STRATEGY,
+        top_k=settings.RETRIEVAL_TOP_K,
+        metrics=selected_metrics,
+        judge_model=judge_model,
+        pipeline_model=pipeline_model,
+        concurrency=config.concurrency,
+        output_dir=resolved_output_dir,
+        resumed_count=resumed_scored,
+        total_count=len(conversations),
+    )
 
     completed_by_id: dict[str, ConversationResult] = {}
     pending: list[ConversationSample] = []
-    progress = Progress(len(conversations), "evaluate-multiturn")
-    for conv in conversations:
-        cached = resumed_records.get(conv.id)
-        if cached is not None and cached.get("scored"):
-            completed_by_id[conv.id] = conversation_result_from_checkpoint(conv, cached)
-            progress.advance(f"{conv.id} (resumed)")
-        else:
-            pending.append(conv)
+    with RunTracker(len(conversations), "evaluate-multiturn", usage=usage) as tracker:
+        for conv in conversations:
+            cached = resumed_records.get(conv.id)
+            if _is_cached_conv_complete(
+                cached,
+                selected_citation_metrics=selected_citation_metrics,
+                wants_citation_entailment=wants_citation_entailment,
+            ):
+                assert cached is not None
+                resumed_result = conversation_result_from_checkpoint(conv, cached)
+                completed_by_id[conv.id] = resumed_result
+                tracker.record_conversation(resumed_result, resumed=True)
+            else:
+                pending.append(conv)
 
-    worker_count = min(config.concurrency, len(pending))
-    if worker_count:
-        logger.info(
-            "Evaluating %d conversation(s) with concurrency=%d metrics=%s",
-            len(pending),
-            worker_count,
-            ",".join(selected_metrics),
-        )
-    pending_iter = iter(pending)
+        worker_count = min(config.concurrency, len(pending))
+        if worker_count:
+            logger.debug(
+                "Evaluating %d conversation(s) with concurrency=%d metrics=%s",
+                len(pending),
+                worker_count,
+                ",".join(selected_metrics),
+            )
+        pending_iter = iter(pending)
 
-    async def _worker() -> None:
-        for conversation in pending_iter:
-            if _should_stop(client, stop_event):
-                return
-
-            cached = resumed_records.get(conversation.id)
-            if cached is not None:
-                result = conversation_result_from_checkpoint(conversation, cached)
-            elif live_pipeline is not None:
-                result = await live_pipeline.run_one(conversation)
-                if _has_credit_failure(client, result):
+        async def _worker() -> None:
+            for conversation in pending_iter:
+                if _should_stop(client, stop_event):
                     return
-                if not any("pipeline" in turn.failures for turn in result.turns):
-                    append_multiturn_checkpoint(
-                        checkpoint_path, result, scored=False, usage=usage.as_dict()
+
+                conv_started = time.perf_counter()
+                cached = resumed_records.get(conversation.id)
+                if cached is not None:
+                    result = conversation_result_from_checkpoint(conversation, cached)
+                elif live_pipeline is not None:
+                    result = await live_pipeline.run_one(conversation)
+                    if _has_credit_failure(client, result):
+                        return
+                    if not any("pipeline" in turn.failures for turn in result.turns):
+                        append_multiturn_checkpoint(
+                            checkpoint_path, result, scored=False, usage=usage.as_dict()
+                        )
+                    if stop_event is not None and stop_event.is_set():
+                        return
+                else:
+                    result = fixture_results[conversation.id]
+
+                for idx, turn_result in enumerate(result.turns):
+                    if _should_stop(client, stop_event):
+                        return
+                    turn_result.judge_user_input = build_turn_judge_input(
+                        result.turns[:idx], turn_result.turn
                     )
+                    await _score_turn(
+                        conversation_id=conversation.id,
+                        turn_result=turn_result,
+                        selected_turn_metrics=selected_turn_metrics,
+                        ocr_sources=ocr_sources,
+                        judge=judge,
+                        embeddings=embeddings,
+                        citation_verifier=citation_verifier,
+                        client=client,
+                    )
+                    if _aborted(client):
+                        return
+
+                if selected_conv_metrics:
+                    if _should_stop(client, stop_event):
+                        return
+                    await _score_conversation(
+                        result=result,
+                        selected_conv_metrics=selected_conv_metrics,
+                        judge=judge,
+                        embeddings=embeddings,
+                        client=client,
+                    )
+                    if _aborted(client):
+                        return
+
+                append_multiturn_checkpoint(
+                    checkpoint_path, result, scored=True, usage=usage.as_dict()
+                )
+                completed_by_id[conversation.id] = result
+                tracker.record_conversation(result, elapsed=time.perf_counter() - conv_started)
+
                 if stop_event is not None and stop_event.is_set():
                     return
-            else:
-                result = fixture_results[conversation.id]
 
-            for idx, turn_result in enumerate(result.turns):
-                if _should_stop(client, stop_event):
-                    return
-                turn_result.judge_user_input = build_turn_judge_input(
-                    result.turns[:idx], turn_result.turn
-                )
-                await _score_turn(
-                    conversation_id=conversation.id,
-                    turn_result=turn_result,
-                    selected_turn_metrics=selected_turn_metrics,
-                    ocr_sources=ocr_sources,
-                    judge=judge,
-                    embeddings=embeddings,
-                    client=client,
-                )
-                if _aborted(client):
-                    return
-
-            if selected_conv_metrics:
-                if _should_stop(client, stop_event):
-                    return
-                await _score_conversation(
-                    result=result,
-                    selected_conv_metrics=selected_conv_metrics,
-                    judge=judge,
-                    embeddings=embeddings,
-                    client=client,
-                )
-                if _aborted(client):
-                    return
-
-            append_multiturn_checkpoint(checkpoint_path, result, scored=True, usage=usage.as_dict())
-            completed_by_id[conversation.id] = result
-            progress.advance(conversation.id)
-
-            if stop_event is not None and stop_event.is_set():
-                return
-
-    if worker_count:
-        await asyncio.gather(*(_worker() for _ in range(worker_count)))
+        if worker_count:
+            await asyncio.gather(*(_worker() for _ in range(worker_count)))
 
     completed = [completed_by_id[conv.id] for conv in conversations if conv.id in completed_by_id]
     if client is not None and client.credits_exhausted is not None:
@@ -320,7 +392,6 @@ async def run_multiturn_evaluation(
         ],
     )
     write_multiturn_report(report, resolved_config, checkpoint_path=keep_checkpoint)
-    _log_summary(report)
     return report
 
 
@@ -384,6 +455,7 @@ async def _score_turn(
     ocr_sources: dict[str, str],
     judge: OpenRouterRagasLLM | None,
     embeddings: OpenRouterEmbeddings | None,
+    citation_verifier: OpenRouterCitationVerifier | None,
     client: OpenRouterClient | None,
 ) -> None:
     if not selected_turn_metrics:
@@ -400,7 +472,9 @@ async def _score_turn(
             turn_result.failures[col] = reason
         return
 
-    ragas_names, run_passage, skipped = _plan_turn_metrics(turn_result, selected_turn_metrics)
+    ragas_names, run_passage, citation_names, skipped = _plan_turn_metrics(
+        turn_result, selected_turn_metrics
+    )
     for col, reason in skipped.items():
         if col not in turn_result.scores:
             turn_result.skipped[col] = reason
@@ -428,6 +502,23 @@ async def _score_turn(
         elif pr_score is not None:
             turn_result.failures.pop("passage_recall", None)
             turn_result.scores["passage_recall"] = pr_score
+
+    if citation_names:
+        wants_entailment = any(name in CITATION_ENTAILMENT_METRIC_NAMES for name in citation_names)
+        needs_citation = any(
+            name not in turn_result.scores and name not in turn_result.skipped
+            for name in citation_names
+        ) or (wants_entailment and turn_result.citation_audit is None)
+        if needs_citation:
+            await _score_turn_citations(
+                turn_result=turn_result,
+                citation_names=citation_names,
+                wants_entailment=wants_entailment,
+                verifier=citation_verifier,
+                client=client,
+            )
+            if _aborted(client):
+                return
 
     pending_ragas = [
         name
@@ -562,17 +653,18 @@ async def _score_conversation(
 def _plan_turn_metrics(
     turn_result: TurnResult,
     selected_turn_metrics: tuple[str, ...],
-) -> tuple[list[str], bool, dict[str, str]]:
+) -> tuple[list[str], bool, list[str], dict[str, str]]:
     turn = turn_result.turn
     skipped: dict[str, str] = {}
 
     if is_non_evaluative_turn(turn):
         for name in selected_turn_metrics:
             skipped[TURN_METRIC_COLUMNS[name]] = "Non-evaluative turn"
-        return [], False, skipped
+        return [], False, [], skipped
 
     answerable = turn.metadata.get("answerable")
     ragas_names: list[str] = []
+    citation_names: list[str] = []
     run_passage = False
 
     for name in selected_turn_metrics:
@@ -584,6 +676,8 @@ def _plan_turn_metrics(
                 skipped[col] = "No reference_contexts"
             else:
                 run_passage = True
+        elif name in CITATION_METRIC_NAMES:
+            citation_names.append(name)
         elif name == "factual_correctness":
             if not turn.reference:
                 skipped[col] = "No turn reference"
@@ -608,7 +702,86 @@ def _plan_turn_metrics(
         elif name in TURN_RAGAS_METRIC_NAMES:
             ragas_names.append(name)
 
-    return ragas_names, run_passage, skipped
+    return ragas_names, run_passage, citation_names, skipped
+
+
+async def _score_turn_citations(
+    *,
+    turn_result: TurnResult,
+    citation_names: list[str],
+    wants_entailment: bool,
+    verifier: OpenRouterCitationVerifier | None,
+    client: OpenRouterClient | None,
+) -> None:
+    raw_answerable = turn_result.turn.metadata.get("answerable")
+    answerable = raw_answerable if isinstance(raw_answerable, bool) else None
+    try:
+        outcome = await evaluate_response_citations(
+            turn_result.response,
+            turn_result.retrieved_contexts,
+            verifier,
+            answerable=answerable,
+            compute_entailment=wants_entailment,
+        )
+    except (InsufficientCreditsError, InterruptedError):
+        return
+    except Exception as exc:
+        if _aborted(client):
+            return
+        if CITATION_VALIDITY_METRIC in citation_names:
+            validity = score_citation_validity(
+                turn_result.response, turn_result.retrieved_contexts, answerable=answerable
+            )
+            if validity.score is not None:
+                turn_result.failures.pop(CITATION_VALIDITY_METRIC, None)
+                turn_result.skipped.pop(CITATION_VALIDITY_METRIC, None)
+                turn_result.scores[CITATION_VALIDITY_METRIC] = validity.score
+            elif validity.skip_reason is not None:
+                turn_result.failures.pop(CITATION_VALIDITY_METRIC, None)
+                turn_result.skipped[CITATION_VALIDITY_METRIC] = validity.skip_reason
+        for name in citation_names:
+            if name == CITATION_VALIDITY_METRIC:
+                continue
+            turn_result.failures[name] = str(exc)
+        return
+
+    for name in citation_names:
+        if name in outcome.scores:
+            turn_result.failures.pop(name, None)
+            turn_result.skipped.pop(name, None)
+            turn_result.scores[name] = outcome.scores[name]
+        elif name in outcome.skipped:
+            turn_result.failures.pop(name, None)
+            turn_result.skipped[name] = outcome.skipped[name]
+        elif name in outcome.failures:
+            turn_result.failures[name] = outcome.failures[name]
+    turn_result.citation_audit = outcome.audit
+
+
+def _is_cached_conv_complete(
+    cached: dict[str, Any] | None,
+    *,
+    selected_citation_metrics: tuple[str, ...],
+    wants_citation_entailment: bool,
+) -> bool:
+    if cached is None or not cached.get("scored"):
+        return False
+    if not selected_citation_metrics:
+        return True
+    for raw_turn in cached.get("turns") or []:
+        if not isinstance(raw_turn, dict):
+            continue
+        scores = raw_turn.get("scores") or {}
+        skipped = raw_turn.get("skipped") or {}
+        if any(m not in scores and m not in skipped for m in selected_citation_metrics):
+            return False
+        if (
+            wants_citation_entailment
+            and any(m in scores for m in selected_citation_metrics)
+            and not isinstance(raw_turn.get("citation_audit"), dict)
+        ):
+            return False
+    return True
 
 
 def _apply_row_scores(
@@ -686,15 +859,3 @@ def _has_credit_failure(client: OpenRouterClient | None, result: ConversationRes
             client.mark_credits_exhausted(err)
             return True
     return False
-
-
-def _log_summary(report: dict[str, Any]) -> None:
-    metrics = report["aggregate"]["metrics"]
-    summary = " | ".join(
-        f"{metric}={entry['mean']:.3f} (scored={entry['scored']}, skipped={entry['skipped']}, failed={entry['failed']})"
-        if entry["mean"] is not None
-        else f"{metric}=n/a (scored={entry['scored']}, skipped={entry['skipped']}, failed={entry['failed']})"
-        for metric, entry in metrics.items()
-    )
-    logger.info("Multi-turn aggregate scores: %s", summary or "none")
-    logger.info("Usage: %s", report["usage"])

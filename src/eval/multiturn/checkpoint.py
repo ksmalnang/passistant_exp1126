@@ -46,6 +46,11 @@ def append_multiturn_checkpoint(
                 "scores": dict(turn_res.scores),
                 "skipped": dict(turn_res.skipped),
                 "failures": dict(turn_res.failures),
+                **(
+                    {"citation_audit": turn_res.citation_audit}
+                    if turn_res.citation_audit is not None
+                    else {}
+                ),
             }
             for turn_res in result.turns
         ],
@@ -159,6 +164,11 @@ def _load_report_as_checkpoint(
                     "scores": dict(turn.get("scores") or {}),
                     "skipped": dict(turn.get("skipped") or {}),
                     "failures": dict(turn.get("failures") or {}),
+                    **(
+                        {"citation_audit": turn["citation_audit"]}
+                        if isinstance(turn.get("citation_audit"), dict)
+                        else {}
+                    ),
                 }
                 for idx, turn in enumerate(raw_turns, start=1)
                 if isinstance(turn, dict)
@@ -220,6 +230,11 @@ def conversation_result_from_checkpoint(
                 scores={str(k): float(v) for k, v in (raw.get("scores") or {}).items()},
                 skipped={str(k): str(v) for k, v in (raw.get("skipped") or {}).items()},
                 failures={str(k): str(v) for k, v in (raw.get("failures") or {}).items()},
+                citation_audit=(
+                    dict(raw["citation_audit"])
+                    if isinstance(raw.get("citation_audit"), dict)
+                    else None
+                ),
             )
         )
     return ConversationResult(
